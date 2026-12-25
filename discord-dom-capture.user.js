@@ -1,17 +1,17 @@
 // ==UserScript==
 // @name         Discord DOM Scroll Capture
 // @namespace    https://github.com/kalgsto/discord-dom-capture
-// @version      2.0.1
-// @description  Captures visible Discord DM and server messages from the live DOM as you scroll (zero API calls, no tokens) and exports AI-ready Markdown or true-to-Discord offline HTML.
+// @version      2.1.0
+// @description  Captures visible Discord DM and server messages from the live DOM as you scroll (zero API calls, no tokens) and exports structured JSONL, AI-ready Markdown, or true-to-Discord offline HTML.
 // @author       FearTheReaper
 // @homepageURL  https://github.com/RealFearTheReaper/discord-dom-capture
 // @supportURL   https://github.com/RealFearTheReaper/discord-dom-capture/issues
 // @downloadURL  https://raw.githubusercontent.com/RealFearTheReaper/discord-dom-capture/main/discord-dom-capture.user.js
 // @updateURL    https://raw.githubusercontent.com/RealFearTheReaper/discord-dom-capture/main/discord-dom-capture.user.js
 // @license      MIT
-// @match        https://discord.com/channels/*
-// @match        https://ptb.discord.com/channels/*
-// @match        https://canary.discord.com/channels/*
+// @match        https://discord.com/*
+// @match        https://ptb.discord.com/*
+// @match        https://canary.discord.com/*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
@@ -44,14 +44,30 @@
         const defaults = {
             redactSecrets: true,
             autoResetAfterDrop: true,
-            includeHtmlOnDrop: false
+            includeMdOnDrop: false,
+            includeHtmlOnDrop: false,
+            useInboxSubfolder: false,
+            v21JsonlDefaultMigrated: true
         };
         try {
             const raw = JSON.parse(localStorage.getItem(STORAGE_PREFS_KEY) || 'null');
             if (raw && typeof raw === 'object') {
                 if (typeof raw.redactSecrets === 'boolean') defaults.redactSecrets = raw.redactSecrets;
                 if (typeof raw.autoResetAfterDrop === 'boolean') defaults.autoResetAfterDrop = raw.autoResetAfterDrop;
-                if (typeof raw.includeHtmlOnDrop === 'boolean') defaults.includeHtmlOnDrop = raw.includeHtmlOnDrop;
+                if (typeof raw.useInboxSubfolder === 'boolean') defaults.useInboxSubfolder = raw.useInboxSubfolder;
+                if (raw.v21JsonlDefaultMigrated === true) {
+                    if (typeof raw.includeMdOnDrop === 'boolean') defaults.includeMdOnDrop = raw.includeMdOnDrop;
+                    if (typeof raw.includeHtmlOnDrop === 'boolean') defaults.includeHtmlOnDrop = raw.includeHtmlOnDrop;
+                } else {
+                    defaults.includeMdOnDrop = false;
+                    defaults.includeHtmlOnDrop = false;
+                    defaults.v21JsonlDefaultMigrated = true;
+                    try {
+                        localStorage.setItem(STORAGE_PREFS_KEY, JSON.stringify(defaults));
+                    } catch {
+                        // Ignore storage errors during migration
+                    }
+                }
             }
         } catch {
             // Keep defaults
@@ -64,7 +80,10 @@
             localStorage.setItem(STORAGE_PREFS_KEY, JSON.stringify({
                 redactSecrets: state.redactSecrets,
                 autoResetAfterDrop: state.autoResetAfterDrop,
-                includeHtmlOnDrop: state.includeHtmlOnDrop
+                includeMdOnDrop: state.includeMdOnDrop,
+                includeHtmlOnDrop: state.includeHtmlOnDrop,
+                useInboxSubfolder: state.useInboxSubfolder,
+                v21JsonlDefaultMigrated: true
             }));
         } catch {
             // Ignore storage errors
@@ -78,7 +97,9 @@
         dropping: false,
         redactSecrets: prefs.redactSecrets,
         autoResetAfterDrop: prefs.autoResetAfterDrop,
+        includeMdOnDrop: prefs.includeMdOnDrop,
         includeHtmlOnDrop: prefs.includeHtmlOnDrop,
+        useInboxSubfolder: prefs.useInboxSubfolder,
         menuOpen: false,
         messages: new Map(), // messageId (string snowflake) -> record
         lastCompletedSnapshot: null, // { channelTitle, channelUrl, messages: Map } preserved after Drop auto-reset
@@ -297,6 +318,59 @@
             .replace(/\s*\(edited\)\s*[A-Za-z]+,\s+[A-Za-z]+\s+\d{1,2},\s+\d{4}\s+at\s+\d{1,2}:\d{2}\s*[AP]M/gi, ' (edited)')
             .replace(/\s{2,}/g, ' ')
             .trim();
+    }
+
+    function isChannelRoute(pathname) {
+        return /^\/channels\//.test(String(pathname || location.pathname || ''));
+    }
+
+    function parseDiscordChannelRoute(urlStr) {
+        const src = String(urlStr || state.capturedChannelUrl || state.channelUrl || location.href || '');
+        const m = src.match(/\/channels\/(@me|\d{17,20})\/(\d{17,20})/);
+        if (!m) {
+            return { guildId: '', channelId: '', isDm: false };
+        }
+        return { guildId: m[1], channelId: m[2], isDm: m[1] === '@me' };
+    }
+
+    function isDiscordAttachmentUrl(url) {
+        return /^https?:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/(?:ephemeral-)?attachments\//i.test(String(url || '').trim());
+    }
+
+    function normalizeDiscordAttachmentUrl(rawUrl) {
+        const s = String(rawUrl || '').trim();
+        if (!s) {
+            return '';
+        }
+        if (!isDiscordAttachmentUrl(s)) {
+            return s;
+        }
+        const hashIdx = s.indexOf('#');
+        const hash = hashIdx >= 0 ? s.slice(hashIdx) : '';
+        const noHash = hashIdx >= 0 ? s.slice(0, hashIdx) : s;
+        const qIdx = noHash.indexOf('?');
+        if (qIdx < 0) {
+            return s;
+        }
+        const base = noHash.slice(0, qIdx);
+        const query = noHash.slice(qIdx + 1);
+        const kept = [];
+        for (const seg of query.split('&')) {
+            if (!seg || seg === '=') {
+                continue;
+            }
+            const eqIdx = seg.indexOf('=');
+            const rawKey = eqIdx >= 0 ? seg.slice(0, eqIdx) : seg;
+            if (!rawKey) {
+                continue;
+            }
+            const lowerKey = rawKey.toLowerCase();
+            if (lowerKey === 'width' || lowerKey === 'height' || lowerKey === 'format' || lowerKey === 'animated') {
+                continue;
+            }
+            kept.push(seg);
+        }
+        return kept.length ? (base + '?' + kept.join('&') + hash) : (base + hash);
     }
 
     function canonicalMediaKey(url) {
@@ -1294,20 +1368,36 @@
         // 1. Direct media & file attachments
         const links = acc.querySelectorAll('a[href]');
         for (const a of links) {
-            const href = resolveDiscordUrl(a.getAttribute('href') || '');
-            const hrefKey = canonicalMediaKey(href);
-            if (!href || seenUrls.has(hrefKey)) {
+            const rawHref = resolveDiscordUrl(a.getAttribute('href') || '');
+            if (!rawHref) {
+                continue;
+            }
+            const normalizedUrl = normalizeDiscordAttachmentUrl(rawHref);
+            const targetUrl = normalizedUrl || rawHref;
+            const hrefKey = canonicalMediaKey(targetUrl);
+            if (seenUrls.has(hrefKey)) {
                 continue;
             }
             const inEmbed = Boolean(a.closest('article, [class*="embedWrapper"], [class*="embedFull"]'));
             seenUrls.add(hrefKey);
             const label = (a.textContent || '').replace(/\u2060/g, '').trim();
-            const isCdn = /cdn\.discordapp\.com|media\.discordapp\.net/i.test(href);
-            const cleanPath = href.split('?')[0];
+            const isCdn = /cdn\.discordapp\.com|media\.discordapp\.net/i.test(targetUrl);
+            const cleanPath = targetUrl.split('?')[0];
             const fname = label || cleanPath.split('/').pop() || 'attachment';
 
             if (isCdn && !inEmbed) {
-                notes.push('[Attachment: ' + fname + '](' + href + ')');
+                const innerImg = a.querySelector('img');
+                const alt = (
+                    (innerImg ? (innerImg.getAttribute('alt') || innerImg.getAttribute('aria-label') || '') : '') ||
+                    a.getAttribute('aria-label') ||
+                    ''
+                ).replace(/\u2060/g, '').trim();
+                const isSpoiler = Boolean(a.closest('[class*="spoiler" i]'));
+                const isAnimated =
+                    /\.(gif|apng)$/i.test(cleanPath) ||
+                    /[?&]animated=true(?:&|$)/i.test(rawHref) ||
+                    Boolean(innerImg && /[?&]animated=true(?:&|$)/i.test(innerImg.getAttribute('src') || ''));
+                notes.push('[Attachment: ' + fname + '](' + targetUrl + ')');
                 let type = 'file';
                 if (/\.(png|jpe?g|gif|webp|avif)$/i.test(cleanPath)) {
                     type = 'image';
@@ -1316,9 +1406,18 @@
                 } else if (/\.(mp3|wav|ogg|flac|m4a)$/i.test(cleanPath)) {
                     type = 'audio';
                 }
-                attachments.push({ type, url: href, name: fname });
+                attachments.push({
+                    type,
+                    url: targetUrl,
+                    raw_url: rawHref,
+                    canonical_key: hrefKey,
+                    name: fname,
+                    alt,
+                    is_spoiler: isSpoiler,
+                    is_animated: isAnimated
+                });
             } else if (!inEmbed && label) {
-                notes.push('[Embed Link: ' + label + '](' + href + ')');
+                notes.push('[Embed Link: ' + label + '](' + targetUrl + ')');
             }
         }
 
@@ -1338,38 +1437,72 @@
             if (inInvite) {
                 continue;
             }
-            const src = safeHttpUrl(img.getAttribute('src') || '');
-            const srcKey = canonicalMediaKey(src);
-            if (!src || seenUrls.has(srcKey)) {
+            const rawSrc = safeHttpUrl(img.getAttribute('src') || '');
+            if (!rawSrc) {
                 continue;
             }
-            if (/\/(?:clan-badges|guild-tag-badges|badge-icons|icons)\//i.test(src)) {
+            const normalizedUrl = normalizeDiscordAttachmentUrl(rawSrc);
+            const targetUrl = normalizedUrl || rawSrc;
+            const srcKey = canonicalMediaKey(targetUrl);
+            if (seenUrls.has(srcKey)) {
                 continue;
             }
-            if (/cdn\.discordapp\.com|media\.discordapp\.net/i.test(src)) {
+            if (/\/(?:clan-badges|guild-tag-badges|badge-icons|icons)\//i.test(targetUrl)) {
+                continue;
+            }
+            if (/cdn\.discordapp\.com|media\.discordapp\.net/i.test(targetUrl)) {
                 seenUrls.add(srcKey);
-                const fname = (img.getAttribute('alt') || src.split('?')[0].split('/').pop() || 'image').replace(/\u2060/g, '');
-                attachments.push({ type: 'image', url: src, name: fname });
-                notes.push('[Attachment: ' + fname + '](' + src + ')');
+                const cleanPath = targetUrl.split('?')[0];
+                const alt = (img.getAttribute('alt') || img.getAttribute('aria-label') || '').replace(/\u2060/g, '').trim();
+                const fname = (alt || cleanPath.split('/').pop() || 'image').replace(/\u2060/g, '');
+                const isSpoiler = Boolean(img.closest('[class*="spoiler" i]'));
+                const isAnimated = /\.(gif|apng)$/i.test(cleanPath) || /[?&]animated=true(?:&|$)/i.test(rawSrc);
+                attachments.push({
+                    type: 'image',
+                    url: targetUrl,
+                    raw_url: rawSrc,
+                    canonical_key: srcKey,
+                    name: fname,
+                    alt,
+                    is_spoiler: isSpoiler,
+                    is_animated: isAnimated
+                });
+                notes.push('[Attachment: ' + fname + '](' + targetUrl + ')');
             }
         }
 
         const videos = acc.querySelectorAll('video[src], video source[src]');
         for (const v of videos) {
-            const src = safeHttpUrl(v.getAttribute('src') || '');
-            const srcKey = canonicalMediaKey(src);
-            if (!src || seenUrls.has(srcKey)) {
+            const rawSrc = safeHttpUrl(v.getAttribute('src') || '');
+            if (!rawSrc) {
+                continue;
+            }
+            const normalizedUrl = normalizeDiscordAttachmentUrl(rawSrc);
+            const targetUrl = normalizedUrl || rawSrc;
+            const srcKey = canonicalMediaKey(targetUrl);
+            if (seenUrls.has(srcKey)) {
                 continue;
             }
             seenUrls.add(srcKey);
             const videoEl = v.tagName === 'VIDEO' ? v : v.closest('video');
             const isGifVideo = Boolean(
                 (videoEl && (videoEl.loop || videoEl.autoplay || !videoEl.controls)) ||
-                /tenor\.com|giphy\.com|klipy\.com|\/gif/i.test(src)
+                /tenor\.com|giphy\.com|klipy\.com|\/gif/i.test(targetUrl)
             );
-            const fname = src.split('?')[0].split('/').pop() || (isGifVideo ? 'animation.mp4' : 'video.mp4');
-            attachments.push({ type: isGifVideo ? 'gif' : 'video', url: src, name: fname });
-            notes.push((isGifVideo ? '[GIF: ' : '[Attachment: ') + fname + '](' + src + ')');
+            const alt = ((videoEl && (videoEl.getAttribute('aria-label') || videoEl.getAttribute('title'))) || '').replace(/\u2060/g, '').trim();
+            const isSpoiler = Boolean(v.closest('[class*="spoiler" i]'));
+            const fname = targetUrl.split('?')[0].split('/').pop() || (isGifVideo ? 'animation.mp4' : 'video.mp4');
+            attachments.push({
+                type: isGifVideo ? 'gif' : 'video',
+                url: targetUrl,
+                raw_url: rawSrc,
+                canonical_key: srcKey,
+                name: fname,
+                alt,
+                is_spoiler: isSpoiler,
+                is_animated: isGifVideo
+            });
+            notes.push((isGifVideo ? '[GIF: ' : '[Attachment: ') + fname + '](' + targetUrl + ')');
         }
 
         // 2. Rich Embeds
@@ -1801,6 +1934,28 @@
         });
     }
 
+    function formatSingleMessageMarkdown(msg) {
+        const badgePart = msg.badge ? ' [' + msg.badge + ']' : '';
+        const tsPart = msg.displayTs ? ' (' + msg.displayTs + ')' : '';
+        const out = ['### ' + msg.author + badgePart + tsPart];
+        if (msg.replyLine) {
+            out.push(msg.replyLine);
+        }
+        if (msg.body) {
+            out.push(msg.body);
+        }
+        if (msg.accessories && msg.accessories.length) {
+            for (const acc of msg.accessories) {
+                out.push(acc);
+            }
+        }
+        if (msg.reactions && msg.reactions.length) {
+            const rxLine = msg.reactions.map((rx) => (rx.emojiAlt || 'emoji') + ' ' + rx.count).join(' · ');
+            out.push('[Reactions: ' + rxLine + ']');
+        }
+        return out.join('\n');
+    }
+
     function buildMarkdownTranscript() {
         const sorted = getSortedMessages();
         const now = new Date();
@@ -1815,24 +1970,7 @@
         ];
 
         for (const msg of sorted) {
-            const badgePart = msg.badge ? ' [' + msg.badge + ']' : '';
-            const tsPart = msg.displayTs ? ' (' + msg.displayTs + ')' : '';
-            lines.push('### ' + msg.author + badgePart + tsPart);
-            if (msg.replyLine) {
-                lines.push(msg.replyLine);
-            }
-            if (msg.body) {
-                lines.push(msg.body);
-            }
-            if (msg.accessories && msg.accessories.length) {
-                for (const acc of msg.accessories) {
-                    lines.push(acc);
-                }
-            }
-            if (msg.reactions && msg.reactions.length) {
-                const rxLine = msg.reactions.map((rx) => (rx.emojiAlt || 'emoji') + ' ' + rx.count).join(' · ');
-                lines.push('[Reactions: ' + rxLine + ']');
-            }
+            lines.push(formatSingleMessageMarkdown(msg));
             lines.push('');
         }
 
@@ -1841,6 +1979,109 @@
             md = redactSecrets(md);
         }
         return md;
+    }
+
+    function buildJsonlTranscript() {
+        const sorted = getSortedMessages();
+        const now = new Date();
+        const sourceUrl = getChannelBaseUrl() || safeHttpUrl(state.capturedChannelUrl || state.channelUrl || location.href) || '';
+        let sourcePath = String(location.pathname || '');
+        if (sourceUrl) {
+            try {
+                sourcePath = new URL(sourceUrl).pathname;
+            } catch {
+                // Keep location.pathname fallback
+            }
+        }
+        const route = parseDiscordChannelRoute(sourceUrl);
+        const channelTitle = maybeRedact(state.channelTitle || getChannelLabel());
+        const lines = [
+            JSON.stringify({
+                type: 'capture_meta',
+                schema_version: 1,
+                captured_at: now.toISOString(),
+                source_path: sourcePath,
+                source_url: sourceUrl,
+                guild_id: route.guildId,
+                channel_id: route.channelId,
+                channel_title: channelTitle,
+                is_dm: route.isDm,
+                message_count: sorted.length,
+                secret_redaction: Boolean(state.redactSecrets)
+            })
+        ];
+
+        for (const msg of sorted) {
+            const attachments = (msg.attachments || []).map((att) => {
+                const rawNormUrl = String(att.url || '');
+                const rawOrigUrl = String(att.raw_url || rawNormUrl);
+                const url = isDiscordAttachmentUrl(rawNormUrl) ? rawNormUrl : maybeRedact(rawNormUrl);
+                const rawUrl = isDiscordAttachmentUrl(rawOrigUrl) ? rawOrigUrl : maybeRedact(rawOrigUrl);
+                return {
+                    type: String(att.type || 'file'),
+                    url,
+                    raw_url: rawUrl,
+                    canonical_key: String(att.canonical_key || canonicalMediaKey(rawNormUrl)),
+                    name: maybeRedact(att.name || ''),
+                    alt: maybeRedact(att.alt || ''),
+                    is_spoiler: Boolean(att.is_spoiler),
+                    is_animated: Boolean(att.is_animated)
+                };
+            });
+
+            const embeds = (msg.embeds || []).map((emb) => {
+                const rawTitleUrl = String(emb.titleUrl || '');
+                const rawThumbUrl = String(emb.thumbnailUrl || '');
+                const rawImgUrl = String(emb.imageUrl || '');
+                return {
+                    color: String(emb.color || '#4e5058'),
+                    provider: maybeRedact(emb.provider || ''),
+                    author: maybeRedact(emb.author || ''),
+                    title: maybeRedact(emb.title || ''),
+                    titleUrl: isDiscordAttachmentUrl(rawTitleUrl) ? rawTitleUrl : maybeRedact(rawTitleUrl),
+                    description: maybeRedact(emb.description || ''),
+                    fields: (emb.fields || []).map((f) => ({
+                        name: maybeRedact(f.name || ''),
+                        value: maybeRedact(f.value || '')
+                    })),
+                    thumbnailUrl: isDiscordAttachmentUrl(rawThumbUrl) ? rawThumbUrl : maybeRedact(rawThumbUrl),
+                    imageUrl: isDiscordAttachmentUrl(rawImgUrl) ? rawImgUrl : maybeRedact(rawImgUrl),
+                    footer: maybeRedact(emb.footer || '')
+                };
+            });
+
+            const reactions = (msg.reactions || []).map((rx) => {
+                const rawRxSrc = String(rx.emojiSrc || '');
+                return {
+                    emojiAlt: String(rx.emojiAlt || ''),
+                    emojiSrc: isDiscordAttachmentUrl(rawRxSrc) ? rawRxSrc : maybeRedact(rawRxSrc),
+                    count: String(rx.count || '')
+                };
+            });
+
+            lines.push(JSON.stringify({
+                type: 'message',
+                message_id: String(msg.id || ''),
+                guild_id: route.guildId,
+                channel_id: route.channelId,
+                channel_title: channelTitle,
+                author: maybeRedact(msg.author || 'Unknown'),
+                badge: maybeRedact(msg.badge || ''),
+                is_system: Boolean(msg.isSystem),
+                iso_ts: String(msg.isoTs || ''),
+                display_ts: String(msg.displayTs || ''),
+                reply_to_id: (msg.replyMeta && msg.replyMeta.targetId) ? String(msg.replyMeta.targetId) : '',
+                reply_line: maybeRedact(msg.replyLine || ''),
+                body: maybeRedact(msg.body || ''),
+                accessories: (msg.accessories || []).map((a) => maybeRedact(a)),
+                attachments,
+                embeds,
+                reactions,
+                markdown_block: maybeRedact(formatSingleMessageMarkdown(msg))
+            }));
+        }
+
+        return lines.join('\n') + '\n';
     }
 
     function avatarFallbackHue(name) {
@@ -3626,6 +3867,22 @@ ${rows.join('\n')}
         window.setTimeout(() => URL.revokeObjectURL(url), 60000);
     }
 
+    function exportJsonlFile() {
+        if (state.capturing || state.messages.size === 0) {
+            scanVisibleMessages();
+        }
+        if (state.messages.size === 0) {
+            showToast('No messages found on screen. Open a DM or channel first.', true);
+            return;
+        }
+        const jsonl = buildJsonlTranscript();
+        const stamp = formatFileStamp(new Date());
+        const slug = toSafeSlug(state.channelTitle || getChannelLabel());
+        const fileName = stamp + '_' + slug + '.jsonl';
+        triggerDownload(jsonl, fileName, 'application/x-ndjson;charset=utf-8');
+        showToast('Downloaded ' + fileName + ' (' + state.messages.size + ' msgs).');
+    }
+
     function exportMarkdownFile() {
         if (state.capturing || state.messages.size === 0) {
             scanVisibleMessages();
@@ -3676,7 +3933,7 @@ ${rows.join('\n')}
 
     async function chooseDropFolder() {
         if (typeof window.showDirectoryPicker !== 'function') {
-            showToast('Direct folder drop requires Chrome, Edge, or Brave. Use Download .md/.html instead.', true);
+            showToast('Direct folder drop requires Chrome, Edge, or Brave. Use Download .jsonl/.md/.html instead.', true);
             return null;
         }
         try {
@@ -3733,18 +3990,23 @@ ${rows.join('\n')}
         const archiveBase = stamp + '_' + slug;
 
         if (typeof window.showDirectoryPicker !== 'function') {
-            const md = buildMarkdownTranscript();
-            triggerDownload(md, archiveBase + '.md', 'text/markdown;charset=utf-8');
-            let extraNote = '';
+            const jsonl = buildJsonlTranscript();
+            triggerDownload(jsonl, archiveBase + '.jsonl', 'application/x-ndjson;charset=utf-8');
+            const formats = ['JSONL'];
+            if (state.includeMdOnDrop) {
+                const md = buildMarkdownTranscript();
+                triggerDownload(md, archiveBase + '.md', 'text/markdown;charset=utf-8');
+                formats.push('MD');
+            }
             if (state.includeHtmlOnDrop) {
                 const html = buildHtmlArchive();
                 triggerDownload(html, archiveBase + '.html', 'text/html;charset=utf-8');
-                extraNote = ' + HTML';
+                formats.push('HTML');
             }
             finalizeDropSnapshotAndReset();
             updateHud();
             showToast(
-                'Direct folder drop needs Chrome/Edge; downloaded ' + count + ' msgs (MD' + extraNote + ').' +
+                'Direct folder drop needs Chrome/Edge; downloaded ' + count + ' msgs (' + formats.join(' + ') + ').' +
                 (state.autoResetAfterDrop ? ' Buffer cleared.' : '')
             );
             return;
@@ -3752,7 +4014,8 @@ ${rows.join('\n')}
 
         state.dropping = true;
         updateHud();
-        let wroteMd = false;
+        let wrotePrimary = false;
+        let currentStage = 'LATEST_DISCORD.md';
 
         try {
             let dirHandle = state.dropDirHandle;
@@ -3778,20 +4041,41 @@ ${rows.join('\n')}
 
             const md = buildMarkdownTranscript();
             await writeTextToDir(dirHandle, 'LATEST_DISCORD.md', md);
-            await writeTextToDir(dirHandle, archiveBase + '.md', md);
-            wroteMd = true;
 
-            let extraNote = '';
-            if (state.includeHtmlOnDrop) {
-                const html = buildHtmlArchive();
-                await writeTextToDir(dirHandle, archiveBase + '.html', html);
-                extraNote = ' + HTML';
+            let archiveDirHandle = dirHandle;
+            let usedInbox = false;
+            if (state.useInboxSubfolder && String(dirHandle.name || '').toLowerCase() !== 'inbox') {
+                try {
+                    archiveDirHandle = await dirHandle.getDirectoryHandle('Inbox', { create: true });
+                    usedInbox = true;
+                } catch {
+                    archiveDirHandle = dirHandle;
+                }
             }
 
+            currentStage = archiveBase + '.jsonl';
+            const jsonl = buildJsonlTranscript();
+            await writeTextToDir(archiveDirHandle, archiveBase + '.jsonl', jsonl);
+            wrotePrimary = true;
+
+            const formats = ['JSONL'];
+            if (state.includeMdOnDrop) {
+                currentStage = archiveBase + '.md';
+                await writeTextToDir(archiveDirHandle, archiveBase + '.md', md);
+                formats.push('MD');
+            }
+            if (state.includeHtmlOnDrop) {
+                currentStage = archiveBase + '.html';
+                const html = buildHtmlArchive();
+                await writeTextToDir(dirHandle, archiveBase + '.html', html);
+                formats.push('HTML');
+            }
+
+            const destLabel = usedInbox ? (dirHandle.name + '/Inbox') : dirHandle.name;
             finalizeDropSnapshotAndReset();
             updateHud();
             showToast(
-                'Dropped ' + count + ' msgs to "' + dirHandle.name + '" (MD' + extraNote + ').' +
+                'Dropped ' + count + ' msgs to "' + destLabel + '" (' + formats.join(' + ') + ').' +
                 (state.autoResetAfterDrop ? ' Buffer cleared.' : '')
             );
         } catch (err) {
@@ -3800,14 +4084,14 @@ ${rows.join('\n')}
                 showToast('Saved drop folder no longer exists. Click Drop again to pick a new one.', true);
             } else if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) {
                 showToast(
-                    (wroteMd ? 'MD saved, but HTML write permission was revoked. ' : 'Folder access was revoked or blocked by the browser. ') +
-                    'Re-pick Drop Folder in the menu or use Download .md/.html.',
+                    (wrotePrimary ? 'JSONL saved, but ' + currentStage + ' write permission was revoked. ' : 'Folder access was revoked or blocked by the browser. ') +
+                    'Re-pick Drop Folder in the menu or use Download .jsonl/.md/.html.',
                     true
                 );
             } else if (err && err.name === 'AbortError') {
                 showToast('Drop cancelled.');
             } else {
-                const prefix = wroteMd ? 'MD written, but HTML drop failed: ' : 'Drop failed: ';
+                const prefix = wrotePrimary ? 'JSONL written, but ' + currentStage + ' failed: ' : 'Drop failed: ';
                 showToast(prefix + (err && err.message ? err.message : 'write error'), true);
             }
         } finally {
@@ -3879,6 +4163,7 @@ ${rows.join('\n')}
                 --accent: oklch(0.72 0.16 155);
                 --accent-bg: oklch(0.27 0.06 155);
                 --danger: oklch(0.70 0.17 25);
+                color-scheme: dark;
                 font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
                 font-size: 11.5px;
                 color: var(--text);
@@ -3897,7 +4182,7 @@ ${rows.join('\n')}
                 display: inline-flex;
                 align-items: center;
                 gap: 4px;
-                min-block-size: 26px;
+                min-block-size: 28px;
                 padding: 2px 5px 2px 7px;
                 background: var(--bg);
                 border: 1px solid var(--border);
@@ -3953,7 +4238,7 @@ ${rows.join('\n')}
                 color: var(--text);
                 border: 1px solid transparent;
                 border-radius: 5px;
-                min-block-size: 22px;
+                min-block-size: 24px;
                 padding: 0 7px;
                 font-size: 11.5px;
                 font-weight: 500;
@@ -3965,7 +4250,7 @@ ${rows.join('\n')}
                 white-space: nowrap;
                 transition: background-color 110ms ease-out, border-color 110ms ease-out;
             }
-            button:hover:not(:disabled) {
+            button:hover:not(:disabled):not([aria-disabled="true"]) {
                 background: var(--bg-hover);
                 border-color: oklch(0.42 0.016 260);
             }
@@ -3973,7 +4258,8 @@ ${rows.join('\n')}
                 outline: 2px solid var(--accent);
                 outline-offset: 1px;
             }
-            button:disabled {
+            button:disabled,
+            button[aria-disabled="true"] {
                 opacity: 0.45;
                 cursor: not-allowed;
             }
@@ -3988,13 +4274,15 @@ ${rows.join('\n')}
             }
             button.menu-btn {
                 padding: 0 5px;
-                min-inline-size: 22px;
+                min-inline-size: 24px;
             }
             .menu {
                 position: absolute;
-                top: 30px;
+                top: 32px;
                 right: 0;
-                min-width: 228px;
+                z-index: 10;
+                min-width: 248px;
+                max-width: calc(100vw - 16px);
                 background: var(--bg);
                 border: 1px solid var(--border);
                 border-radius: 8px;
@@ -4002,14 +4290,19 @@ ${rows.join('\n')}
                 display: none;
                 flex-direction: column;
                 gap: 3px;
+                pointer-events: none;
                 box-shadow: 0 8px 22px oklch(0.06 0.01 260 / 0.6);
             }
             .menu.open {
                 display: flex;
+                pointer-events: auto;
+            }
+            .menu.open ~ .toast {
+                display: none;
             }
             .menu button {
                 width: 100%;
-                min-block-size: 26px;
+                min-block-size: 28px;
                 justify-content: space-between;
                 padding: 0 8px;
             }
@@ -4035,6 +4328,7 @@ ${rows.join('\n')}
                 display: flex;
                 align-items: center;
                 gap: 7px;
+                min-block-size: 26px;
                 padding: 4px 8px;
                 border-radius: 5px;
                 font-size: 11.5px;
@@ -4044,12 +4338,21 @@ ${rows.join('\n')}
             .check-row:hover {
                 background: var(--bg-elev);
             }
+            .check-row:has(input:focus-visible) {
+                background: var(--bg-elev);
+                outline: 2px solid var(--accent);
+                outline-offset: -1px;
+            }
             .check-row input {
                 margin: 0;
                 accent-color: var(--accent);
             }
+            .check-row input:focus-visible {
+                outline: 2px solid var(--accent);
+                outline-offset: 2px;
+            }
             .toast {
-                margin-top: 5px;
+                margin-top: 6px;
                 max-width: 330px;
                 font-size: 11px;
                 line-height: 1.35;
@@ -4059,6 +4362,7 @@ ${rows.join('\n')}
                 border-left: 2px solid var(--accent);
                 border-radius: 6px;
                 padding: 5px 8px;
+                pointer-events: none;
                 box-shadow: 0 6px 16px oklch(0.05 0.01 260 / 0.55);
                 display: none;
             }
@@ -4117,36 +4421,39 @@ ${rows.join('\n')}
             }
         </style>
         <div class="wrap" role="region" aria-label="Discord DOM Capture">
-            <div class="bar collapsed" id="pillBar">
+            <div class="bar collapsed" id="pillBar" role="toolbar" aria-label="Capture controls">
                 <div class="grip" id="dragHandle" tabindex="0" role="button" aria-label="Drag capture toolbar or press Enter to reset position" data-tip="Discord DOM Capture (drag to move, double-click or press Enter to snap back to top bar)">
                     <span class="dot" id="statusDot" aria-hidden="true"></span>
                     <span class="count active-only" id="countBadge">0</span>
                 </div>
                 <span class="sep active-only" aria-hidden="true"></span>
                 <button type="button" class="primary" id="toggleBtn" data-tip="Start or pause live DOM scroll capture (Alt+Shift+R)">Start</button>
-                <button type="button" class="active-only" id="dropBtn" data-tip="Write LATEST_DISCORD.md + archive directly to your chosen folder (Alt+Shift+D)">Drop</button>
+                <button type="button" class="active-only" id="dropBtn" data-tip="Write LATEST_DISCORD.md + .jsonl archive (+ optional .md/.html) to your chosen folder (Alt+Shift+D)">Drop</button>
                 <button type="button" class="active-only" id="htmlBtn" data-tip="Download true-to-Discord offline HTML archive (Alt+Shift+H)">HTML</button>
                 <button type="button" class="active-only" id="copyBtn" data-tip="Copy sorted Markdown transcript to clipboard (Alt+Shift+C)">Copy</button>
-                <button type="button" class="menu-btn" id="menuBtn" aria-haspopup="true" aria-expanded="false" aria-label="Capture options" data-tip="Options: Drop Folder, Download .md/.html, Restore Last, Preferences (Alt+Shift+M)">&#9662;</button>
+                <button type="button" class="menu-btn" id="menuBtn" aria-haspopup="true" aria-expanded="false" aria-label="Capture options" data-tip="Options: Drop Folder, Download .jsonl/.md/.html, Restore Last, Preferences (Alt+Shift+M)">&#9662;</button>
             </div>
-            <div class="menu" id="menuPanel" role="menu">
+            <div class="menu" id="menuPanel" role="menu" aria-label="Capture options">
                 <button type="button" id="folderBtn" role="menuitem" data-tip="Pick or change the target folder for 1-click Drop">
                     <span>Drop Folder</span><span class="folder-tag" id="folderTag">Not set</span>
                 </button>
-                <button type="button" id="saveMdBtn" role="menuitem" data-tip="Download AI-ready Markdown transcript as a .md file">
+                <button type="button" id="saveJsonlBtn" role="menuitem" data-tip="Download structured NDJSON (.jsonl) transcript with message metadata and raw attachment URLs (Alt+Shift+J)">
+                    <span>Download .jsonl</span><span class="kbd">Alt+Shift+J</span>
+                </button>
+                <button type="button" id="saveMdBtn" role="menuitem" data-tip="Download AI-ready Markdown transcript as a .md file (Alt+Shift+E)">
                     <span>Download .md</span><span class="kbd">Alt+Shift+E</span>
                 </button>
-                <button type="button" id="saveHtmlBtn" role="menuitem" data-tip="Download true-to-Discord offline HTML archive with search and theme toggle">
+                <button type="button" id="saveHtmlBtn" role="menuitem" data-tip="Download true-to-Discord offline HTML archive with search and theme toggle (Alt+Shift+H)">
                     <span>Download .html</span><span class="kbd">Alt+Shift+H</span>
                 </button>
                 <button type="button" id="restoreBtn" role="menuitem" data-tip="Restore your most recently dropped capture so you can also export HTML or copy it">
                     <span>Restore Last Drop</span>
                 </button>
                 <div class="menu-sep" role="separator"></div>
-                <button type="button" id="snapBtn" role="menuitem" data-tip="Capture only messages currently visible on screen">
+                <button type="button" id="snapBtn" role="menuitem" data-tip="Capture only messages currently visible on screen (Alt+Shift+S)">
                     <span>Snap View</span><span class="kbd">Alt+Shift+S</span>
                 </button>
-                <button type="button" id="clearBtn" role="menuitem" data-tip="Clear buffered messages">
+                <button type="button" id="clearBtn" role="menuitem" data-tip="Clear buffered messages (Alt+Shift+X)">
                     <span>Clear Buffer</span><span class="kbd">Alt+Shift+X</span>
                 </button>
                 <button type="button" id="resetPosBtn" role="menuitem" data-tip="Snap toolbar back to Discord's top bar">
@@ -4157,11 +4464,19 @@ ${rows.join('\n')}
                     <input type="checkbox" id="autoResetToggle" />
                     <span>Auto-reset after Drop</span>
                 </label>
-                <label class="check-row" data-tip="Also write a timestamped .html archive alongside Markdown when clicking Drop">
+                <label class="check-row" data-tip="Also write a timestamped .md archive alongside .jsonl when clicking Drop">
+                    <input type="checkbox" id="includeMdToggle" />
+                    <span>Include Markdown on Drop</span>
+                </label>
+                <label class="check-row" data-tip="Also write a timestamped .html archive at the drop folder root when clicking Drop">
                     <input type="checkbox" id="includeHtmlToggle" />
                     <span>Include HTML on Drop</span>
                 </label>
-                <label class="check-row" data-tip="Automatically redact API keys, passwords, webhooks, and Discord tokens before export">
+                <label class="check-row" data-tip="Write timestamped .jsonl (and optional .md) archives into an Inbox/ subfolder (never nests Inbox/Inbox)">
+                    <input type="checkbox" id="useInboxToggle" />
+                    <span>Drop archives into Inbox/</span>
+                </label>
+                <label class="check-row" data-tip="Automatically redact API keys, passwords, webhooks, and Discord tokens in text fields before export (signed attachment URLs stay intact)">
                     <input type="checkbox" id="redactToggle" />
                     <span>Redact secrets</span>
                 </label>
@@ -4170,8 +4485,6 @@ ${rows.join('\n')}
         </div>
         <div class="tooltip" id="tooltip" role="tooltip"></div>
     `;
-
-    document.body.appendChild(host);
 
     const pillBar = shadow.getElementById('pillBar');
     const dragHandle = shadow.getElementById('dragHandle');
@@ -4185,6 +4498,7 @@ ${rows.join('\n')}
     const menuPanel = shadow.getElementById('menuPanel');
     const folderBtn = shadow.getElementById('folderBtn');
     const folderTag = shadow.getElementById('folderTag');
+    const saveJsonlBtn = shadow.getElementById('saveJsonlBtn');
     const saveMdBtn = shadow.getElementById('saveMdBtn');
     const saveHtmlBtn = shadow.getElementById('saveHtmlBtn');
     const restoreBtn = shadow.getElementById('restoreBtn');
@@ -4192,14 +4506,44 @@ ${rows.join('\n')}
     const clearBtn = shadow.getElementById('clearBtn');
     const resetPosBtn = shadow.getElementById('resetPosBtn');
     const autoResetToggle = shadow.getElementById('autoResetToggle');
+    const includeMdToggle = shadow.getElementById('includeMdToggle');
     const includeHtmlToggle = shadow.getElementById('includeHtmlToggle');
+    const useInboxToggle = shadow.getElementById('useInboxToggle');
     const redactToggle = shadow.getElementById('redactToggle');
     const toastEl = shadow.getElementById('toast');
     const tooltipEl = shadow.getElementById('tooltip');
 
     autoResetToggle.checked = state.autoResetAfterDrop;
+    includeMdToggle.checked = state.includeMdOnDrop;
     includeHtmlToggle.checked = state.includeHtmlOnDrop;
+    useInboxToggle.checked = state.useInboxSubfolder;
     redactToggle.checked = state.redactSecrets;
+
+    let waitingForBody = false;
+    function ensureHudMounted() {
+        if (!document.body) {
+            if (!waitingForBody) {
+                waitingForBody = true;
+                document.addEventListener('DOMContentLoaded', () => {
+                    waitingForBody = false;
+                    ensureHudMounted();
+                }, { once: true });
+            }
+            return false;
+        }
+        const onChannel = isChannelRoute(location.pathname);
+        host.style.display = onChannel ? '' : 'none';
+        if (!host.isConnected) {
+            document.body.appendChild(host);
+        }
+        if (!onChannel) {
+            hideTooltip();
+            if (state.menuOpen) {
+                setMenuOpen(false);
+            }
+        }
+        return onChannel;
+    }
 
     function showToast(msg, isError) {
         toastEl.textContent = msg;
@@ -4215,15 +4559,27 @@ ${rows.join('\n')}
 
     function setMenuOpen(open, restoreFocus) {
         state.menuOpen = Boolean(open);
+        if (state.menuOpen) {
+            const barRect = pillBar.getBoundingClientRect();
+            if (barRect.right < 264) {
+                menuPanel.style.left = '0';
+                menuPanel.style.right = 'auto';
+            } else {
+                menuPanel.style.right = '0';
+                menuPanel.style.left = 'auto';
+            }
+        }
         menuPanel.classList.toggle('open', state.menuOpen);
         menuBtn.setAttribute('aria-expanded', state.menuOpen ? 'true' : 'false');
         if (state.menuOpen) {
-            const firstItem = menuPanel.querySelector('[role="menuitem"]:not(:disabled)');
+            const firstItem = menuPanel.querySelector('[role="menuitem"]:not([aria-disabled="true"])');
             if (firstItem) {
                 firstItem.focus();
             }
         } else if (restoreFocus) {
+            suppressNextFocusTip = true;
             menuBtn.focus();
+            suppressNextFocusTip = false;
         }
     }
 
@@ -4238,15 +4594,15 @@ ${rows.join('\n')}
         toggleBtn.classList.toggle('live', state.capturing);
         toggleBtn.textContent = state.capturing ? 'Pause' : 'Start';
 
-        dropBtn.disabled = state.dropping;
-        clearBtn.disabled = count === 0;
+        dropBtn.setAttribute('aria-disabled', state.dropping ? 'true' : 'false');
+        clearBtn.setAttribute('aria-disabled', count === 0 ? 'true' : 'false');
         clearBtn.setAttribute(
             'data-tip',
             count === 0 ? 'Buffer is empty; start capture or snap view first' : 'Clear buffered messages (Alt+Shift+X)'
         );
 
         const hasSnap = Boolean(state.lastCompletedSnapshot && state.lastCompletedSnapshot.messages.size > 0);
-        restoreBtn.disabled = !hasSnap;
+        restoreBtn.setAttribute('aria-disabled', !hasSnap ? 'true' : 'false');
         restoreBtn.setAttribute(
             'data-tip',
             hasSnap
@@ -4254,21 +4610,30 @@ ${rows.join('\n')}
                 : 'Available after a Drop auto-reset so you can also export HTML or Copy'
         );
 
+        const extraFormats = [];
+        if (state.includeMdOnDrop) extraFormats.push('.md');
+        if (state.includeHtmlOnDrop) extraFormats.push('.html');
+        const extraLabel = extraFormats.length ? (' + ' + extraFormats.join(' + ')) : '';
+
         if (!hasFsApi) {
             folderTag.textContent = 'Chrome/Edge';
             folderBtn.setAttribute('data-tip', 'Direct folder drop requires Chrome, Edge, or Brave; Drop falls back to browser downloads');
-            dropBtn.setAttribute('data-tip', 'Download Markdown (+ HTML if enabled) via browser downloads (Alt+Shift+D)');
+            dropBtn.setAttribute('data-tip', 'Download .jsonl' + extraLabel + ' via browser downloads (Alt+Shift+D)');
         } else if (state.dropDirHandle && state.dropDirHandle.name) {
-            folderTag.textContent = state.dropDirHandle.name;
+            const folderName = state.dropDirHandle.name;
+            const archiveTarget = (state.useInboxSubfolder && folderName.toLowerCase() !== 'inbox')
+                ? (folderName + '/Inbox')
+                : folderName;
+            folderTag.textContent = folderName;
             dropBtn.setAttribute(
                 'data-tip',
-                'Write LATEST_DISCORD.md + archive straight into "' + state.dropDirHandle.name + '" (Alt+Shift+D)'
+                'Write LATEST_DISCORD.md to "' + folderName + '" and .jsonl' + extraLabel + ' into "' + archiveTarget + '" (Alt+Shift+D)'
             );
         } else {
             folderTag.textContent = 'Not set';
             dropBtn.setAttribute(
                 'data-tip',
-                'Pick your drop folder once, then write LATEST_DISCORD.md + archive in 1 click (Alt+Shift+D)'
+                'Pick your drop folder once, then write LATEST_DISCORD.md + .jsonl' + extraLabel + ' in 1 click (Alt+Shift+D)'
             );
         }
     }
@@ -4287,20 +4652,40 @@ ${rows.join('\n')}
         tooltipEl.style.left = '0px';
         tooltipEl.style.top = '0px';
         const tipRect = tooltipEl.getBoundingClientRect();
-        let left = rect.left + (rect.width - tipRect.width) / 2;
-        left = Math.max(8, Math.min(window.innerWidth - tipRect.width - 8, left));
-        let top = rect.bottom + 8;
-        if (top + tipRect.height > window.innerHeight - 8) {
-            top = rect.top - tipRect.height - 8;
+        let left;
+        let top;
+        if (menuPanel.contains(target)) {
+            const menuRect = menuPanel.getBoundingClientRect();
+            const spaceLeft = menuRect.left - 8;
+            const spaceRight = window.innerWidth - menuRect.right - 8;
+            if (spaceLeft >= tipRect.width + 8 || spaceLeft >= spaceRight) {
+                left = menuRect.left - tipRect.width - 8;
+            } else {
+                left = menuRect.right + 8;
+            }
+            top = rect.top + (rect.height - tipRect.height) / 2;
+        } else {
+            left = rect.left + (rect.width - tipRect.width) / 2;
+            top = rect.bottom + 8;
+            if (top + tipRect.height > window.innerHeight - 8) {
+                top = rect.top - tipRect.height - 8;
+            }
         }
+        left = Math.max(8, Math.min(window.innerWidth - tipRect.width - 8, left));
+        top = Math.max(8, Math.min(window.innerHeight - tipRect.height - 8, top));
         tooltipEl.style.left = Math.round(left) + 'px';
         tooltipEl.style.top = Math.round(top) + 'px';
     }
 
+    let tooltipHideTimer = null;
     function hideTooltip() {
         if (state.tooltipShowTimer) {
             clearTimeout(state.tooltipShowTimer);
             state.tooltipShowTimer = null;
+        }
+        if (tooltipHideTimer) {
+            clearTimeout(tooltipHideTimer);
+            tooltipHideTimer = null;
         }
         if (state.lastActiveTooltipTarget) {
             state.lastActiveTooltipTarget.removeAttribute('aria-describedby');
@@ -4310,22 +4695,35 @@ ${rows.join('\n')}
     }
 
     function openTooltip(target, instant) {
+        if (tooltipHideTimer) {
+            clearTimeout(tooltipHideTimer);
+            tooltipHideTimer = null;
+        }
         const text = target.getAttribute('data-tip');
         if (!text) {
             return;
+        }
+        if (state.lastActiveTooltipTarget && state.lastActiveTooltipTarget !== target) {
+            state.lastActiveTooltipTarget.removeAttribute('aria-describedby');
         }
         tooltipEl.textContent = text;
         tooltipEl.classList.toggle('instant', Boolean(instant));
         positionTooltip(target);
         tooltipEl.classList.add('open');
-        target.setAttribute('aria-describedby', 'tooltip');
-        state.lastActiveTooltipTarget = target;
+        const descTarget = (target.tagName === 'LABEL' && target.control) ? target.control : target;
+        descTarget.setAttribute('aria-describedby', 'tooltip');
+        state.lastActiveTooltipTarget = descTarget;
         state.tooltipOpenSince = Date.now();
     }
 
     let hoverOverTooltip = false;
+    let suppressNextFocusTip = false;
     tooltipEl.addEventListener('pointerenter', () => {
         hoverOverTooltip = true;
+        if (tooltipHideTimer) {
+            clearTimeout(tooltipHideTimer);
+            tooltipHideTimer = null;
+        }
     });
     tooltipEl.addEventListener('pointerleave', () => {
         hoverOverTooltip = false;
@@ -4337,6 +4735,10 @@ ${rows.join('\n')}
         el.addEventListener('pointerenter', () => {
             if (state.tooltipShowTimer) {
                 clearTimeout(state.tooltipShowTimer);
+            }
+            if (tooltipHideTimer) {
+                clearTimeout(tooltipHideTimer);
+                tooltipHideTimer = null;
             }
             const recentlyOpen = Date.now() - state.tooltipOpenSince < 300;
             if (recentlyOpen) {
@@ -4350,14 +4752,28 @@ ${rows.join('\n')}
                 clearTimeout(state.tooltipShowTimer);
                 state.tooltipShowTimer = null;
             }
-            window.setTimeout(() => {
+            if (tooltipHideTimer) {
+                clearTimeout(tooltipHideTimer);
+            }
+            tooltipHideTimer = window.setTimeout(() => {
+                tooltipHideTimer = null;
                 if (!hoverOverTooltip) {
                     hideTooltip();
                 }
-            }, 60);
+            }, 140);
         });
-        el.addEventListener('focus', () => openTooltip(el, true));
-        el.addEventListener('blur', hideTooltip);
+        el.addEventListener('focusin', () => {
+            if (suppressNextFocusTip) {
+                return;
+            }
+            openTooltip(el, true);
+        });
+        el.addEventListener('focusout', (e) => {
+            if (e.relatedTarget && el.contains(e.relatedTarget)) {
+                return;
+            }
+            hideTooltip();
+        });
     }
 
     // Menu keyboard navigation (ArrowUp/ArrowDown/Home/End)
@@ -4365,7 +4781,7 @@ ${rows.join('\n')}
         if (!state.menuOpen) {
             return;
         }
-        const items = Array.from(menuPanel.querySelectorAll('[role="menuitem"]:not(:disabled), input[type="checkbox"]'));
+        const items = Array.from(menuPanel.querySelectorAll('[role="menuitem"], input[type="checkbox"]'));
         if (!items.length) {
             return;
         }
@@ -4407,6 +4823,9 @@ ${rows.join('\n')}
         if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey) {
             return;
         }
+        if (!isChannelRoute(location.pathname)) {
+            return;
+        }
         const k = e.key.toUpperCase();
         if (k === 'R') {
             e.preventDefault();
@@ -4423,6 +4842,9 @@ ${rows.join('\n')}
         } else if (k === 'C') {
             e.preventDefault();
             copyMarkdownToClipboard();
+        } else if (k === 'J') {
+            e.preventDefault();
+            exportJsonlFile();
         } else if (k === 'E') {
             e.preventDefault();
             exportMarkdownFile();
@@ -4500,13 +4922,20 @@ ${rows.join('\n')}
 
     // --- Button Events ---
     toggleBtn.addEventListener('click', toggleCapturing);
-    dropBtn.addEventListener('click', dropToFolder);
+    dropBtn.addEventListener('click', () => {
+        if (dropBtn.getAttribute('aria-disabled') === 'true') return;
+        dropToFolder();
+    });
     htmlBtn.addEventListener('click', exportHtmlFile);
     copyBtn.addEventListener('click', copyMarkdownToClipboard);
     menuBtn.addEventListener('click', () => setMenuOpen(!state.menuOpen));
     folderBtn.addEventListener('click', () => {
         setMenuOpen(false);
         chooseDropFolder();
+    });
+    saveJsonlBtn.addEventListener('click', () => {
+        setMenuOpen(false);
+        exportJsonlFile();
     });
     saveMdBtn.addEventListener('click', () => {
         setMenuOpen(false);
@@ -4517,6 +4946,7 @@ ${rows.join('\n')}
         exportHtmlFile();
     });
     restoreBtn.addEventListener('click', () => {
+        if (restoreBtn.getAttribute('aria-disabled') === 'true') return;
         setMenuOpen(false);
         restoreLastSnapshot();
     });
@@ -4525,6 +4955,7 @@ ${rows.join('\n')}
         runSnapView();
     });
     clearBtn.addEventListener('click', () => {
+        if (clearBtn.getAttribute('aria-disabled') === 'true') return;
         setMenuOpen(false);
         clearBuffer();
     });
@@ -4537,17 +4968,31 @@ ${rows.join('\n')}
         state.autoResetAfterDrop = autoResetToggle.checked;
         savePrefs();
     });
+    includeMdToggle.addEventListener('change', () => {
+        state.includeMdOnDrop = includeMdToggle.checked;
+        savePrefs();
+        updateHud();
+    });
     includeHtmlToggle.addEventListener('change', () => {
         state.includeHtmlOnDrop = includeHtmlToggle.checked;
         savePrefs();
+        updateHud();
+    });
+    useInboxToggle.addEventListener('change', () => {
+        state.useInboxSubfolder = useInboxToggle.checked;
+        savePrefs();
+        updateHud();
     });
     redactToggle.addEventListener('change', () => {
         state.redactSecrets = redactToggle.checked;
         savePrefs();
     });
 
-    // Pause cleanly if user switches to a different DM or channel; reattach observer if Discord remounts <main>
+    window.addEventListener('popstate', ensureHudMounted);
+
+    // Pause cleanly if user switches to a different DM or channel; self-heal HUD mount and observer on SPA changes
     state.urlPollTimer = window.setInterval(() => {
+        ensureHudMounted();
         if (location.href !== state.channelUrl) {
             state.channelUrl = location.href;
             if (state.capturing) {
@@ -4561,5 +5006,6 @@ ${rows.join('\n')}
         }
     }, 1000);
 
+    ensureHudMounted();
     updateHud();
 })();
