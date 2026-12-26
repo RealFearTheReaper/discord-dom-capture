@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v2.1.1] - 2026-12-26
+
+### Changed
+- Retired the `Drop archives into Inbox/` subfolder toggle so `Drop` writes `LATEST_DISCORD.md`, `.jsonl`, and optional `.md`/`.html` directly to the selected drop folder.
+
+### Fixed
+- Persisted all user preferences and HUD dock coordinates in IndexedDB (`discord_dom_capture_fs_v1`) with per-key dirty-flag hydration so Discord Web's startup `window.localStorage` deletion no longer resets checkboxes or toolbar position.
+- Hooked `history.pushState` and `history.replaceState` alongside `popstate` and polling so rapid SPA channel switches before the first message arrives never stamp messages with a stale channel URL.
+- Stripped leading unread bullet markers from `document.title` in `getChannelLabel()` and resolved relative `/channels/` and `/users/` links against `location.origin` for `ptb.discord.com` and `canary.discord.com` parity.
+- Expanded DOM message fingerprinting and `MutationObserver` coverage (`characterData` plus `src`/`href` attributes) so lazy-loaded attachments, reaction-count updates, and same-length message edits are captured reliably.
+- Preserved signed Discord attachment CDN URLs across `.jsonl`, `.md`, and `.html` exports when `Redact secrets` is enabled while redacting non-attachment embed and invite image URLs.
+- Added `pointercancel`, `lostpointercapture`, and `resize` viewport clamping on HUD dragging, plus read-before-write IndexedDB merging on `guild_links_v2` flushes to prevent multi-tab link-cache overwrites.
+
 ## [v2.1.0] - 2026-12-24
 
 ### Added
