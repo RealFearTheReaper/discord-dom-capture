@@ -939,16 +939,16 @@ test('F7 ui_ux_gates: Gates 1-6 + PNG screenshots on HUD and 120-msg exported HT
         if (SCREENSHOT_DIR) {
             await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'hud-desktop-1440x900.png') });
         }
-        await page.setViewportSize({ width: 390, height: 844 });
+        await page.setViewportSize({ width: 960, height: 900 });
         await page.waitForTimeout(120);
-        const hudMobileOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
-        assert.equal(hudMobileOverflow, true);
+        const hudSnapOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
+        assert.equal(hudSnapOverflow, true);
         if (SCREENSHOT_DIR) {
-            await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'hud-mobile-390x844.png') });
+            await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'hud-desktop-snap-960x900.png') });
         }
         await page.keyboard.press('Escape');
 
-        // Export 120-msg HTML archive and run Gates 1-6
+        // Export 120-msg HTML archive and run Desktop-Only (>= 960px Tier 3) Gates 1-6
         await clickShadow(page, 'htmlBtn');
         const htmlDl = await waitForDownload(page, '.html', 0);
         const archiveUrl = 'https://archive.local/ui-120.html';
@@ -967,8 +967,8 @@ test('F7 ui_ux_gates: Gates 1-6 + PNG screenshots on HUD and 120-msg exported HT
         assert.equal(await vp.locator('[title]').count(), 0);
         assert.match(htmlDl.text, /<div class="dc-tooltip" id="dcTooltip" role="tooltip"><\/div>/);
 
-        // Gate 1, 2, 6 at 1440x900
-        for (const vpSize of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+        // Gate 1, 2, 6 across desktop matrix (1440x900 + 960x900 half-screen snap)
+        for (const vpSize of [{ width: 1440, height: 900 }, { width: 960, height: 900 }]) {
             await vp.setViewportSize(vpSize);
             await vp.waitForTimeout(100);
             const metrics = await vp.evaluate(() => {
@@ -997,7 +997,7 @@ test('F7 ui_ux_gates: Gates 1-6 + PNG screenshots on HUD and 120-msg exported HT
             assert.ok(metrics.bodyWidth <= 760, 'Measure too wide: ' + metrics.bodyWidth);
             assert.deepEqual(metrics.issues, []);
             if (SCREENSHOT_DIR) {
-                const fname = vpSize.width === 1440 ? 'archive-desktop-1440x900.png' : 'archive-mobile-390x844.png';
+                const fname = vpSize.width === 1440 ? 'archive-desktop-1440x900.png' : 'archive-desktop-snap-960x900.png';
                 await vp.screenshot({ path: path.join(SCREENSHOT_DIR, fname) });
             }
         }

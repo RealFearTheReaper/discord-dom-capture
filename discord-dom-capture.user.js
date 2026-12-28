@@ -5303,54 +5303,6 @@ body.layout-compact .sys-icon {
     height: 17px;
     object-fit: contain;
 }
-@media (max-width: 640px) {
-    .topbar {
-        position: static;
-        padding: 10px 12px;
-    }
-    .controls {
-        width: 100%;
-    }
-    .controls input, .controls select {
-        flex: 1 1 140px;
-        width: auto;
-        min-width: 0;
-        max-width: 100%;
-    }
-    .msg {
-        padding: 2px 10px;
-    }
-    .msg-row {
-        gap: 10px;
-    }
-    .gutter {
-        width: 34px;
-    }
-    .avatar, .avatar-fallback {
-        width: 34px;
-        height: 34px;
-        font-size: 14px;
-    }
-    .reply-row {
-        margin-left: 8px;
-    }
-    .date-divider {
-        margin: 14px 10px 6px;
-    }
-}
-@media (pointer: coarse) {
-    .controls input, .controls select, .controls button {
-        min-block-size: 44px;
-        min-inline-size: 44px;
-        font-size: 14px;
-    }
-    .inv-btn {
-        min-block-size: 44px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-    }
-}
 @media (prefers-reduced-motion: reduce) {
     .msg, .att-spoiler-inner, .dc-tooltip { transition: none; }
 }
@@ -6043,21 +5995,6 @@ ${rows.join('\n')}
             }
             .tooltip.instant {
                 transition: none;
-            }
-            @media (pointer: coarse) {
-                .bar {
-                    min-block-size: 46px;
-                }
-                button, .menu button {
-                    min-block-size: 44px;
-                    min-inline-size: 44px;
-                }
-                .menu {
-                    top: 50px;
-                }
-                .check-row {
-                    min-block-size: 44px;
-                }
             }
             @media (prefers-reduced-motion: reduce) {
                 button, .tooltip {
