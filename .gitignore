@@ -4,3 +4,5 @@ desktop.ini
 *.bak
 *.bak*
 .vscode/
+node_modules/
+test-results/

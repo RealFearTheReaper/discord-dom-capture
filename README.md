@@ -17,23 +17,23 @@ Archive any Discord Web channel or DM without bots, tokens, or API calls. This b
 
 - **Structured JSONL (`.jsonl`):** NDJSON transcript with a `capture_meta` header and per-message records, including `markdown_block`, normalized full-res attachment URLs, untouched `raw_url` fallbacks, spoiler/animated flags, embeds, and reactions.
 - **AI-Ready Markdown (`.md`):** Clean transcript with `### Author (YYYY-MM-DD HH:MM)` headers, nested headings, reply quotes, embeds, attachments, reactions, and CRLF line endings.
-- **True-to-Discord Offline HTML (`.html`):** Single-file archive with Onyx, Ash, and Light themes, Compact/Cozy toggle, live search, author filter, jump-to-reply links, role colors, animated reactions, expired-CDN fallback, and grayscale-safe print CSS.
-- **Direct Folder Drop:** Writes `LATEST_DISCORD.md` and a timestamped `.jsonl` archive directly to your chosen folder via the File System Access API (with browser download fallback). Toggle **Include Markdown on Drop** or **Include HTML on Drop** anytime, with preferences persisted reliably in IndexedDB.
-- **Self-Healing Shadow DOM HUD:** Matches all Discord Web origins, stays hidden outside `/channels/*`, hooks History navigation to prevent cross-channel buffer races, and persists preferences, toolbar dock position, folder handle, and link cache in IndexedDB.
+- **True-to-Discord Offline HTML (`.html`):** Single-file archive with Onyx, Ash, and Light OKLCH themes, Compact/Cozy toggle, live search, author filter, causal jump-to-reply links, spoiler reveal, accessible tooltips, SHA-256 CSP hardening, and grayscale-safe print CSS.
+- **Direct Folder Drop:** Writes a single timestamped `.jsonl` archive directly to your chosen folder via the File System Access API, with automatic browser download fallback if folder permission is denied or revoked. Optional **Include Markdown on Drop** and **Include HTML on Drop** toggles persist in IndexedDB and show `Drop +HTML`, `Drop +MD`, or `Drop +HTML+MD` directly on the button.
+- **Self-Healing Shadow DOM HUD:** Matches all Discord Web origins, stays hidden outside `/channels/*`, guards split-pane and SPA channel transitions, harvests fast-scrolled rows before DOM unmount, and stores preferences, dock position, folder handle, and link cache atomically in IndexedDB.
 
 ## Installation
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/).
 2. Open the raw script link for 1-click install or in-place upgrade:
-   - **[Install Discord DOM Scroll Capture (`v2.1.1`)](https://raw.githubusercontent.com/RealFearTheReaper/discord-dom-capture/main/discord-dom-capture.user.js)**
+   - **[Install Discord DOM Scroll Capture (`v2.1.2`)](https://raw.githubusercontent.com/RealFearTheReaper/discord-dom-capture/main/discord-dom-capture.user.js)**
 3. Reload Discord Web (`discord.com`, `ptb.discord.com`, or `canary.discord.com`).
 
 ## Usage
 
-1. Open any Discord channel or DM, then click **Start** on the floating pill bar.
+1. Open any Discord channel, forum post, thread, or DM, then click **Start** on the floating pill bar.
 2. Scroll through the messages you want to save.
-3. Click **Drop** to write `LATEST_DISCORD.md` and a `.jsonl` archive (or open the options menu `▾` to download `.jsonl`, `.md`, or `.html` individually).
-4. Optional: turn on **Include Markdown on Drop** or **Include HTML on Drop** in the options menu.
+3. Click **Drop** to write a single timestamped `.jsonl` archive (or open the options menu `▾` to download `.jsonl`, `.md`, or `.html` individually).
+4. Optional: turn on **Include Markdown on Drop** or **Include HTML on Drop** in the options menu. The **Drop** button label updates to show extra active formats.
 5. Open `.html` files in any browser to browse offline, `.md` files in notes/AI tools, or `.jsonl` files in downstream scripts.
 
 ## Keyboard Shortcuts
@@ -53,6 +53,14 @@ Archive any Discord Web channel or DM without bots, tokens, or API calls. This b
 ## Note on Discord Media Links
 
 Discord attachment CDN URLs expire over time. JSONL exports strip preview resize/format query parameters (`width`, `height`, `format`, `animated`) while keeping signed `ex`, `is`, and `hm` values verbatim alongside `raw_url`. Exported HTML archives include an automatic expired-media fallback linking back to the original Discord message.
+
+## Local Verification
+
+Run the offline zero-network fixture suite (`node:test` + Chromium) with:
+
+```sh
+npm test
+```
 
 ## License
 

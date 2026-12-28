@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Discord | #reply-matrix | Fixture Server</title></head>
+<body>
+<main>
+  <h1>reply-matrix</h1>
+  <ol data-list-id="chat-messages">
+    <li id="chat-messages-1100000000000000100-1100000000000000100">
+      <h3 id="message-username-1100000000000000100"><span class="username_a1">ForumOP</span></h3>
+      <time datetime="2026-12-01T10:00:00.000Z">10:00 AM</time>
+      <div id="message-content-1100000000000000100">Starter post in forum thread</div>
+    </li>
+    <li id="chat-messages-1100000000000000100-1100000000000000150">
+      <h3 id="message-username-1100000000000000150"><span class="username_a1">Alice</span></h3>
+      <time datetime="2026-12-01T10:01:00.000Z">10:01 AM</time>
+      <div id="message-reply-context-1100000000000000150"><span class="username_a1">ForumOP</span> Starter post in forum thread</div>
+      <div id="message-content-1100000000000000150">Replying to starter post whose ID equals channel_id</div>
+    </li>
+    <li id="chat-messages-1100000000000000100-1100000000000000201">
+      <h3 id="message-username-1100000000000000201"><span class="username_a1">Bob</span></h3>
+      <time datetime="2026-12-01T10:02:00.000Z">10:02 AM</time>
+      <div id="message-reply-context-1100000000000000201"><span class="username_a1">Alice</span> Replying to starter post</div>
+      <div id="message-content-1100000000000000201">In-window reply resolved via React Fiber</div>
+    </li>
+    <li id="chat-messages-1100000000000000100-1100000000000000202">
+      <h3 id="message-username-1100000000000000202"><span class="username_a1">Carol</span></h3>
+      <time datetime="2026-12-01T10:03:00.000Z">10:03 AM</time>
+      <div id="message-reply-context-1100000000000000202"><span class="username_a1">OlderUser</span> Earlier message outside window</div>
+      <div id="message-content-1100000000000000202">Off-window reply becomes permalink in HTML</div>
+    </li>
+    <li id="chat-messages-1100000000000000100-1100000000000000203">
+      <h3 id="message-username-1100000000000000203"><span class="username_a1">Dave</span></h3>
+      <time datetime="2026-12-01T10:04:00.000Z">10:04 AM</time>
+      <div id="message-reply-context-1100000000000000203"><span class="username_a1">Ghost</span> Original message was deleted</div>
+      <div id="message-content-1100000000000000203">Deleted-parent reply stays static with empty reply_to_id</div>
+    </li>
+  </ol>
+</main>
+</body>
+</html>

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Discord DOM Scroll Capture
 // @namespace    https://github.com/kalgsto/discord-dom-capture
-// @version      2.1.1
+// @version      2.1.2
 // @description  Captures visible Discord DM and server messages from the live DOM as you scroll (zero API calls, no tokens) and exports structured JSONL, AI-ready Markdown, or true-to-Discord offline HTML.
 // @author       FearTheReaper
 // @homepageURL  https://github.com/RealFearTheReaper/discord-dom-capture
@@ -23,6 +23,10 @@
         return;
     }
     window.__discordDomCaptureLoaded = true;
+
+    const SCRIPT_VERSION = '2.1.2';
+    const SNOWFLAKE_RX = /^\d{17,20}$/;
+    const HTML_VIEWER_SCRIPT_SHA256 = 'kyJ8A67gUZ6Otbv7OVOkYchXOKP/LpIFZMCH3vmHirY=';
 
     const STORAGE_POS_KEY = 'discord_dom_capture_pos_v2';
     const STORAGE_PREFS_KEY = 'discord_dom_capture_prefs_v1';
@@ -48,12 +52,13 @@
             autoResetAfterDrop: true,
             includeMdOnDrop: false,
             includeHtmlOnDrop: false,
-            v21JsonlDefaultMigrated: true
+            v21JsonlDefaultMigrated: true,
+            v212JsonlOnlyReset: true
         };
         if (raw && typeof raw === 'object') {
             if (typeof raw.redactSecrets === 'boolean') normalized.redactSecrets = raw.redactSecrets;
             if (typeof raw.autoResetAfterDrop === 'boolean') normalized.autoResetAfterDrop = raw.autoResetAfterDrop;
-            if (raw.v21JsonlDefaultMigrated === true) {
+            if (raw.v212JsonlOnlyReset === true) {
                 if (typeof raw.includeMdOnDrop === 'boolean') normalized.includeMdOnDrop = raw.includeMdOnDrop;
                 if (typeof raw.includeHtmlOnDrop === 'boolean') normalized.includeHtmlOnDrop = raw.includeHtmlOnDrop;
             }
@@ -93,12 +98,15 @@
         messages: new Map(), // messageId (string snowflake) -> record
         lastCompletedSnapshot: null, // { channelTitle, channelUrl, messages: Map } preserved after Drop auto-reset
         channelUrl: location.href,
+        channelBaseUrl: '',
         capturedChannelUrl: '',
         channelTitle: '',
         dropDirHandle: null,
         observer: null,
         observedTarget: null,
         scanTimer: null,
+        lastScanPerfMs: 0,
+        titleResyncTimers: [],
         toastTimer: null,
         urlPollTimer: null,
         lastLinkHarvestAt: 0,
@@ -114,6 +122,9 @@
         loaded: false,
         loadingPromise: null,
         dirty: false,
+        dirtyChannelKeys: new Set(),
+        dirtyUserKeys: new Set(),
+        cacheToGuildId: new WeakMap(),
         guilds: Object.create(null) // guildId -> { channels: {}, users: {}, updatedAt: number }
     };
 
@@ -166,6 +177,35 @@
         }
     }
 
+    async function withIdbReadWriteTransform(storeName, key, transformFn) {
+        const db = await openHandleDb();
+        try {
+            return await new Promise((resolve, reject) => {
+                const tx = db.transaction(storeName, 'readwrite');
+                const store = tx.objectStore(storeName);
+                let finalVal;
+                const getReq = store.get(key);
+                getReq.onsuccess = () => {
+                    try {
+                        finalVal = transformFn(getReq.result);
+                        if (finalVal !== undefined) {
+                            store.put(finalVal, key);
+                        }
+                    } catch (err) {
+                        try { tx.abort(); } catch { /* ignore */ }
+                        reject(err);
+                    }
+                };
+                getReq.onerror = () => reject(getReq.error);
+                tx.oncomplete = () => resolve(finalVal);
+                tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed'));
+                tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+            });
+        } finally {
+            try { db.close(); } catch { /* ignore */ }
+        }
+    }
+
     async function loadSavedDropDirHandle() {
         try {
             return (await withIdbStore(IDB_STORE, 'readonly', (s) => s.get(IDB_DIR_KEY))) || null;
@@ -198,14 +238,27 @@
             autoResetAfterDrop: Boolean(state.autoResetAfterDrop),
             includeMdOnDrop: Boolean(state.includeMdOnDrop),
             includeHtmlOnDrop: Boolean(state.includeHtmlOnDrop),
-            v21JsonlDefaultMigrated: true
+            v21JsonlDefaultMigrated: true,
+            v212JsonlOnlyReset: true
         };
     }
 
-    function savePrefs(changedKey) {
-        if (changedKey) {
-            state.dirtyPrefKeys.add(changedKey);
+    function savePrefs(patchOrKey) {
+        const patch = {};
+        if (typeof patchOrKey === 'string' && patchOrKey) {
+            state.dirtyPrefKeys.add(patchOrKey);
+            patch[patchOrKey] = Boolean(state[patchOrKey]);
+        } else if (patchOrKey && typeof patchOrKey === 'object') {
+            for (const [k, v] of Object.entries(patchOrKey)) {
+                if (k === 'redactSecrets' || k === 'autoResetAfterDrop' || k === 'includeMdOnDrop' || k === 'includeHtmlOnDrop') {
+                    state.dirtyPrefKeys.add(k);
+                    patch[k] = Boolean(v);
+                } else if (k === 'v212JsonlOnlyReset' || k === 'v21JsonlDefaultMigrated') {
+                    patch[k] = Boolean(v);
+                }
+            }
         }
+        const hasPatch = Object.keys(patch).length > 0;
         const payload = buildPrefsPayload();
         try {
             if (window.localStorage) {
@@ -214,7 +267,29 @@
         } catch {
             // Expected on Discord Web where window.localStorage is stripped
         }
-        withIdbStore(IDB_STORE, 'readwrite', (s) => s.put(payload, IDB_PREFS_KEY)).catch(() => {
+        withIdbReadWriteTransform(IDB_STORE, IDB_PREFS_KEY, (existing) => {
+            const hasExisting = Boolean(existing && typeof existing === 'object');
+            const base = normalizePrefsRecord(hasExisting ? existing : null);
+            if (hasPatch) {
+                for (const [k, v] of Object.entries(patch)) {
+                    base[k] = Boolean(v);
+                }
+                base.v21JsonlDefaultMigrated = true;
+                base.v212JsonlOnlyReset = true;
+                return base;
+            }
+            if (hasExisting) {
+                for (const k of state.dirtyPrefKeys) {
+                    if (k === 'redactSecrets' || k === 'autoResetAfterDrop' || k === 'includeMdOnDrop' || k === 'includeHtmlOnDrop') {
+                        base[k] = Boolean(state[k]);
+                    }
+                }
+                base.v21JsonlDefaultMigrated = true;
+                base.v212JsonlOnlyReset = true;
+                return base;
+            }
+            return payload;
+        }).catch(() => {
             // Non-fatal persistence failure
         });
     }
@@ -223,6 +298,7 @@
         try {
             const saved = await withIdbStore(IDB_STORE, 'readonly', (s) => s.get(IDB_PREFS_KEY));
             if (saved && typeof saved === 'object') {
+                const needsV212Reset = saved.v212JsonlOnlyReset !== true;
                 const norm = normalizePrefsRecord(saved);
                 for (const key of ['redactSecrets', 'autoResetAfterDrop', 'includeMdOnDrop', 'includeHtmlOnDrop']) {
                     if (!state.dirtyPrefKeys.has(key)) {
@@ -232,8 +308,24 @@
                 if (typeof syncCheckboxUi === 'function') {
                     syncCheckboxUi();
                 }
-                if (state.dirtyPrefKeys.size > 0) {
-                    savePrefs();
+                if (needsV212Reset) {
+                    const resetPatch = {
+                        v212JsonlOnlyReset: true,
+                        includeMdOnDrop: Boolean(state.includeMdOnDrop),
+                        includeHtmlOnDrop: Boolean(state.includeHtmlOnDrop)
+                    };
+                    if (state.dirtyPrefKeys.size > 0) {
+                        for (const k of state.dirtyPrefKeys) {
+                            resetPatch[k] = Boolean(state[k]);
+                        }
+                    }
+                    savePrefs(resetPatch);
+                } else if (state.dirtyPrefKeys.size > 0) {
+                    const dirtyPatch = {};
+                    for (const k of state.dirtyPrefKeys) {
+                        dirtyPatch[k] = Boolean(state[k]);
+                    }
+                    savePrefs(dirtyPatch);
                 }
             } else if (initialPrefsLoad.foundLegacy || state.dirtyPrefKeys.size > 0) {
                 savePrefs();
@@ -365,19 +457,272 @@
         return g;
     }
 
+    function tryDecodeUriComponent(str) {
+        const s = String(str || '');
+        if (!s || !s.includes('%')) {
+            return s;
+        }
+        try {
+            return decodeURIComponent(s);
+        } catch {
+            return s;
+        }
+    }
+
+    function fnv1a32(str) {
+        const s = String(str || '');
+        let h = 0x811c9dc5;
+        for (let i = 0; i < s.length; i++) {
+            h ^= s.charCodeAt(i);
+            h = Math.imul(h, 0x01000193);
+        }
+        return (h >>> 0).toString(16).padStart(8, '0');
+    }
+
+    function isValidParentSnowflake(cand, ownMessageId) {
+        const s = String(cand || '').trim();
+        const own = String(ownMessageId || '').trim();
+        if (!SNOWFLAKE_RX.test(s) || !SNOWFLAKE_RX.test(own) || s === own) {
+            return false;
+        }
+        try {
+            return BigInt(s) < BigInt(own);
+        } catch {
+            return false;
+        }
+    }
+
+    function extractParentIdFromProps(props, ownMessageId) {
+        if (!props || typeof props !== 'object') {
+            return '';
+        }
+        const roots = [
+            props,
+            props.message,
+            props.baseMessage,
+            props.repliedMessage,
+            props.referencedMessage,
+            props.reply,
+            props.messageReference
+        ];
+        for (const obj of roots) {
+            if (!obj || typeof obj !== 'object') {
+                continue;
+            }
+            const candidates = [
+                obj.message_id,
+                obj.messageId,
+                obj.messageReference && obj.messageReference.message_id,
+                obj.messageReference && obj.messageReference.messageId,
+                obj.message_reference && obj.message_reference.message_id,
+                obj.message_reference && obj.message_reference.messageId,
+                obj.referencedMessage && obj.referencedMessage.id,
+                obj.referenced_message && obj.referenced_message.id,
+                obj.repliedMessage && obj.repliedMessage.message && obj.repliedMessage.message.id,
+                obj.repliedMessage && obj.repliedMessage.id,
+                obj.reply && obj.reply.message && obj.reply.message.id,
+                obj.reply && obj.reply.id
+            ];
+            if (obj === props.repliedMessage || obj === props.referencedMessage || obj === props.reply) {
+                candidates.unshift(obj.id, obj.message && obj.message.id);
+            }
+            for (const cand of candidates) {
+                if (isValidParentSnowflake(cand, ownMessageId)) {
+                    return String(cand).trim();
+                }
+            }
+        }
+        return '';
+    }
+
+    function extractReplyTargetSnowflake(liEl, replyEl, ownMessageId) {
+        if (!replyEl || !SNOWFLAKE_RX.test(String(ownMessageId || ''))) {
+            return '';
+        }
+        // Stage 1: Passive DOM inspection inside replyEl
+        try {
+            const links = replyEl.querySelectorAll('a[href*="/channels/"]');
+            for (const a of links) {
+                const href = a.getAttribute('href') || '';
+                const m = href.match(/\/channels\/(?:@me|\d{17,20})\/\d{17,20}\/(\d{17,20})/);
+                if (m && isValidParentSnowflake(m[1], ownMessageId)) {
+                    return m[1];
+                }
+            }
+            const idNodes = [replyEl].concat(Array.from(replyEl.querySelectorAll('[data-message-id], [id^="message-content-"], [id^="message-"]')));
+            for (const node of idNodes) {
+                if (!node || typeof node.getAttribute !== 'function') {
+                    continue;
+                }
+                const dataId = node.getAttribute('data-message-id') || '';
+                if (isValidParentSnowflake(dataId, ownMessageId)) {
+                    return dataId;
+                }
+                const domId = node.id || '';
+                const m = domId.match(/(?:^|-)(\d{17,20})$/);
+                if (m && isValidParentSnowflake(m[1], ownMessageId)) {
+                    return m[1];
+                }
+            }
+        } catch {
+            // Continue to bounded React Fiber read
+        }
+
+        const getFiberMsgId = (props) => {
+            const msg = props && (props.message || props.baseMessage);
+            const id = msg && msg.id ? String(msg.id).trim() : '';
+            return SNOWFLAKE_RX.test(id) ? id : '';
+        };
+
+        // Stage 2: Bounded main-world React 18 Fiber prop walk (stops if crossing a different message's fiber)
+        const roots = [replyEl, liEl].filter(Boolean);
+        for (const rootEl of roots) {
+            let keys;
+            try {
+                keys = Object.keys(rootEl);
+            } catch {
+                continue;
+            }
+            for (const key of keys) {
+                if (key.startsWith('__reactProps$')) {
+                    const p = rootEl[key];
+                    const pMsgId = getFiberMsgId(p);
+                    if (!pMsgId || pMsgId === ownMessageId) {
+                        const found = extractParentIdFromProps(p, ownMessageId);
+                        if (found) {
+                            return found;
+                        }
+                    }
+                } else if (key.startsWith('__reactFiber$')) {
+                    let fiber = rootEl[key];
+                    const seen = new Set();
+                    let depth = 0;
+                    while (fiber && typeof fiber === 'object' && depth < 16 && !seen.has(fiber)) {
+                        seen.add(fiber);
+                        const memoId = getFiberMsgId(fiber.memoizedProps);
+                        const pendId = getFiberMsgId(fiber.pendingProps);
+                        if ((memoId && memoId !== ownMessageId) || (pendId && pendId !== ownMessageId)) {
+                            break;
+                        }
+                        const fromMemo = extractParentIdFromProps(fiber.memoizedProps, ownMessageId);
+                        if (fromMemo) {
+                            return fromMemo;
+                        }
+                        const fromPend = extractParentIdFromProps(fiber.pendingProps, ownMessageId);
+                        if (fromPend) {
+                            return fromPend;
+                        }
+                        fiber = fiber.return;
+                        depth++;
+                    }
+                }
+            }
+        }
+
+        // Stage 3: Unloaded / deleted parent fallback (never return ownMessageId)
+        return '';
+    }
+
+    function extractAuthorFromReactFiber(liEl, ownMessageId) {
+        if (!liEl) {
+            return '';
+        }
+        let keys;
+        try {
+            keys = Object.keys(liEl);
+        } catch {
+            return '';
+        }
+        const getFiberMsgId = (props) => {
+            const msg = props && (props.message || props.baseMessage);
+            const id = msg && msg.id ? String(msg.id).trim() : '';
+            return SNOWFLAKE_RX.test(id) ? id : '';
+        };
+        const readAuthor = (props) => {
+            const msgId = getFiberMsgId(props);
+            if (ownMessageId && msgId && msgId !== ownMessageId) {
+                return null; // Signal crossing into a different message's fiber
+            }
+            const msg = props && (props.message || props.baseMessage);
+            const au = msg && msg.author;
+            if (!au || typeof au !== 'object') {
+                return '';
+            }
+            const name = au.globalName || au.global_name || au.username || '';
+            return typeof name === 'string' ? stripServerTagNoise(name).trim() : '';
+        };
+        for (const key of keys) {
+            if (key.startsWith('__reactProps$')) {
+                const name = readAuthor(liEl[key]);
+                if (name) {
+                    return name;
+                }
+            } else if (key.startsWith('__reactFiber$')) {
+                let fiber = liEl[key];
+                const seen = new Set();
+                let depth = 0;
+                while (fiber && typeof fiber === 'object' && depth < 16 && !seen.has(fiber)) {
+                    seen.add(fiber);
+                    const fromMemo = readAuthor(fiber.memoizedProps);
+                    if (fromMemo === null) break;
+                    if (fromMemo) return fromMemo;
+                    const fromPend = readAuthor(fiber.pendingProps);
+                    if (fromPend === null) break;
+                    if (fromPend) return fromPend;
+                    fiber = fiber.return;
+                    depth++;
+                }
+            }
+        }
+        return '';
+    }
+
+    function stripDiscordTitlePrefix(raw) {
+        let s = String(raw || '').replace(/[\u2060]/g, '').trim();
+        let prev = '';
+        while (s && s !== prev) {
+            prev = s;
+            s = s.replace(/^(?:[\s\u2022\u00B7\u25CF*•]+|\(\d+\+?\)\s*)+/u, '').trim();
+        }
+        s = s.replace(/^Discord(?:\s+(?:PTB|Canary))?\s*\|\s*/i, '').trim();
+        s = s.replace(/^[\s\u2022\u00B7\u25CF*•]+/u, '').trim();
+        if (/^Discord(?:\s+(?:PTB|Canary))?$/i.test(s)) {
+            return '';
+        }
+        return s;
+    }
+
     function getChannelLabel() {
-        const rawTitle = (document.title || '')
-            .replace(/^[\s\u2022\u00B7*•]*(?:\(\d+\)\s*)?Discord\s*\|\s*/i, '')
-            .replace(/^[\s\u2022\u00B7•]+/, '')
-            .trim();
-        if (rawTitle) {
-            return rawTitle;
+        const cleaned = stripDiscordTitlePrefix(document.title || '');
+        if (cleaned) {
+            return cleaned;
         }
         const h1 = document.querySelector('main h1, header h1');
         if (h1 && h1.textContent) {
-            return h1.textContent.trim();
+            const h1Text = stripDiscordTitlePrefix(h1.textContent) || h1.textContent.trim();
+            if (h1Text) {
+                return h1Text;
+            }
         }
         return 'Discord Conversation';
+    }
+
+    function detectIsGroupDm(route, cleanLabel) {
+        if (!route || !route.isDm) {
+            return false;
+        }
+        try {
+            if (document.querySelector('[aria-label="Add Friends to DM"], header img[src*="/channel-icons/"]')) {
+                return true;
+            }
+        } catch {
+            // Ignore selector errors
+        }
+        const label = String(cleanLabel || '').trim();
+        if (label && label !== 'Discord Conversation' && !label.startsWith('@')) {
+            return true;
+        }
+        return false;
     }
 
     function toSafeSlug(text) {
@@ -481,7 +826,7 @@
         if (!trimmed || /[\x00-\x1f\x7f\s]/.test(trimmed)) {
             return '';
         }
-        if (trimmed.startsWith('/channels/')) {
+        if (/^\/(?:channels|users|invite|events)\//.test(trimmed)) {
             return safeHttpUrl(getDiscordOrigin() + trimmed);
         }
         return safeHttpUrl(trimmed);
@@ -561,10 +906,11 @@
         for (const [gid, entry] of Object.entries(rawAll)) {
             if (!entry || typeof entry !== 'object') continue;
             const target = getOrCreateGuildCache(gid);
+            const entryUpdatedAt = typeof entry.updatedAt === 'number' ? entry.updatedAt : 0;
             if (entry.channels && typeof entry.channels === 'object') {
                 for (const [k, v] of Object.entries(entry.channels)) {
                     const safe = safeHttpUrl(v);
-                    if (k && safe && !target.channels[k]) {
+                    if (k && safe && !Object.prototype.hasOwnProperty.call(target.channels, k)) {
                         target.channels[k] = safe;
                     }
                 }
@@ -572,16 +918,107 @@
             if (entry.users && typeof entry.users === 'object') {
                 for (const [k, v] of Object.entries(entry.users)) {
                     const safe = safeHttpUrl(v);
-                    if (k && safe && !target.users[k]) {
+                    if (k && safe && !Object.prototype.hasOwnProperty.call(target.users, k)) {
                         target.users[k] = safe;
                     }
                 }
             }
-            if (typeof entry.updatedAt === 'number' && entry.updatedAt > (target.updatedAt || 0)) {
-                target.updatedAt = entry.updatedAt;
+            if (entryUpdatedAt > (target.updatedAt || 0)) {
+                target.updatedAt = entryUpdatedAt;
             }
         }
         pruneLinkStoreLimits();
+    }
+
+    function mergePlainGuildMaps(savedAll, memAll, dirtyChKeys, dirtyUKeys) {
+        const merged = Object.create(null);
+        const addSaved = (src) => {
+            if (!src || typeof src !== 'object') return;
+            for (const [gid, entry] of Object.entries(src)) {
+                if (!entry || typeof entry !== 'object') continue;
+                const target = {
+                    channels: Object.create(null),
+                    users: Object.create(null),
+                    updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : 0
+                };
+                if (entry.channels && typeof entry.channels === 'object') {
+                    for (const [k, v] of Object.entries(entry.channels)) {
+                        const safe = safeHttpUrl(v);
+                        if (k && safe) target.channels[k] = safe;
+                    }
+                }
+                if (entry.users && typeof entry.users === 'object') {
+                    for (const [k, v] of Object.entries(entry.users)) {
+                        const safe = safeHttpUrl(v);
+                        if (k && safe) target.users[k] = safe;
+                    }
+                }
+                merged[gid] = target;
+            }
+        };
+        const addMem = (src) => {
+            if (!src || typeof src !== 'object') return;
+            for (const [gid, entry] of Object.entries(src)) {
+                if (!entry || typeof entry !== 'object') continue;
+                if (!Object.prototype.hasOwnProperty.call(merged, gid)) {
+                    merged[gid] = {
+                        channels: Object.create(null),
+                        users: Object.create(null),
+                        updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : 0
+                    };
+                }
+                const target = merged[gid];
+                const srcTs = typeof entry.updatedAt === 'number' ? entry.updatedAt : 0;
+                if (entry.channels && typeof entry.channels === 'object') {
+                    for (const [k, v] of Object.entries(entry.channels)) {
+                        const safe = safeHttpUrl(v);
+                        const isDirtyKey = Boolean(dirtyChKeys && dirtyChKeys.has(gid + '\x1f' + k));
+                        if (k && safe && (!Object.prototype.hasOwnProperty.call(target.channels, k) || isDirtyKey)) {
+                            target.channels[k] = safe;
+                        }
+                    }
+                }
+                if (entry.users && typeof entry.users === 'object') {
+                    for (const [k, v] of Object.entries(entry.users)) {
+                        const safe = safeHttpUrl(v);
+                        const isDirtyKey = Boolean(dirtyUKeys && dirtyUKeys.has(gid + '\x1f' + k));
+                        if (k && safe && (!Object.prototype.hasOwnProperty.call(target.users, k) || isDirtyKey)) {
+                            target.users[k] = safe;
+                        }
+                    }
+                }
+                if (srcTs > target.updatedAt) {
+                    target.updatedAt = srcTs;
+                }
+            }
+        };
+        addSaved(savedAll);
+        addMem(memAll);
+        const gids = Object.keys(merged);
+        if (gids.length > MAX_CACHED_GUILDS) {
+            gids.sort((a, b) => (merged[b].updatedAt || 0) - (merged[a].updatedAt || 0));
+            for (let i = MAX_CACHED_GUILDS; i < gids.length; i++) {
+                delete merged[gids[i]];
+            }
+        }
+        const plainOut = {};
+        for (const gid of Object.keys(merged)) {
+            const g = merged[gid];
+            const chKeys = Object.keys(g.channels);
+            if (chKeys.length > MAX_CACHED_CHANNELS_PER_GUILD) {
+                for (let i = 0; i < chKeys.length - MAX_CACHED_CHANNELS_PER_GUILD; i++) {
+                    delete g.channels[chKeys[i]];
+                }
+            }
+            const uKeys = Object.keys(g.users);
+            if (uKeys.length > MAX_CACHED_USERS_PER_GUILD) {
+                for (let i = 0; i < uKeys.length - MAX_CACHED_USERS_PER_GUILD; i++) {
+                    delete g.users[uKeys[i]];
+                }
+            }
+            plainOut[gid] = g;
+        }
+        return plainOut;
     }
 
     function initLinkCache() {
@@ -634,26 +1071,39 @@
                 return;
             }
             linkStore.dirty = false;
-            try {
-                const latestSaved = await withIdbStore(IDB_LINKS_STORE, 'readonly', (s) => s.get(IDB_LINKS_KEY));
-                if (latestSaved && typeof latestSaved === 'object') {
-                    mergeGuildEntries(latestSaved);
-                }
-            } catch {
-                // Continue with in-memory snapshot if read fails
-            }
+            const dirtyChSnap = new Set(linkStore.dirtyChannelKeys || []);
+            const dirtyUSnap = new Set(linkStore.dirtyUserKeys || []);
+            if (linkStore.dirtyChannelKeys) linkStore.dirtyChannelKeys.clear();
+            if (linkStore.dirtyUserKeys) linkStore.dirtyUserKeys.clear();
             pruneLinkStoreLimits();
-            const plainCopy = {};
+            const snapshot = Object.create(null);
             for (const [gid, g] of Object.entries(linkStore.guilds)) {
-                plainCopy[gid] = {
-                    channels: Object.assign({}, g.channels),
-                    users: Object.assign({}, g.users),
+                snapshot[gid] = {
+                    channels: Object.assign(Object.create(null), g.channels),
+                    users: Object.assign(Object.create(null), g.users),
                     updatedAt: g.updatedAt || Date.now()
                 };
             }
-            withIdbStore(IDB_LINKS_STORE, 'readwrite', (s) => s.put(plainCopy, IDB_LINKS_KEY)).catch(() => {
-                // Non-fatal persistence failure
-            });
+            try {
+                const merged = await withIdbReadWriteTransform(IDB_LINKS_STORE, IDB_LINKS_KEY, (latestSaved) => (
+                    mergePlainGuildMaps(latestSaved, snapshot, dirtyChSnap, dirtyUSnap)
+                ));
+                if (merged && typeof merged === 'object') {
+                    mergeGuildEntries(merged);
+                }
+            } catch {
+                // Restore dirty state so transient IDB write failures retry on next flush
+                linkStore.dirty = true;
+                if (linkStore.dirtyChannelKeys) {
+                    for (const k of dirtyChSnap) linkStore.dirtyChannelKeys.add(k);
+                }
+                if (linkStore.dirtyUserKeys) {
+                    for (const k of dirtyUSnap) linkStore.dirtyUserKeys.add(k);
+                }
+            }
+            if (linkStore.dirty) {
+                scheduleLinkCacheFlush();
+            }
         }, LINK_SAVE_DEBOUNCE_MS);
     }
 
@@ -663,15 +1113,24 @@
         if (!k || !safe) {
             return false;
         }
+        let gid = linkStore.cacheToGuildId.get(cache) || '';
+        if (!gid) {
+            for (const [candidateGid, gEntry] of Object.entries(linkStore.guilds)) {
+                if (gEntry === cache) { gid = candidateGid; break; }
+            }
+            if (gid) linkStore.cacheToGuildId.set(cache, gid);
+        }
         let changed = false;
         if (cache.channels[k] !== safe) {
             cache.channels[k] = safe;
+            if (gid) linkStore.dirtyChannelKeys.add(gid + '\x1f' + k);
             changed = true;
         }
         // Also index emoji-stripped alias (e.g. "announcements" for "📢announcements")
         const ascii = k.replace(/^[^\w-]+/, '').trim();
-        if (ascii && ascii !== k && !cache.channels[ascii]) {
+        if (ascii && ascii !== k && !Object.prototype.hasOwnProperty.call(cache.channels, ascii)) {
             cache.channels[ascii] = safe;
+            if (gid) linkStore.dirtyChannelKeys.add(gid + '\x1f' + ascii);
             changed = true;
         }
         if (changed) {
@@ -686,9 +1145,17 @@
         if (!k || !userId || !/^\d{15,22}$/.test(userId)) {
             return false;
         }
+        let gid = linkStore.cacheToGuildId.get(cache) || '';
+        if (!gid) {
+            for (const [candidateGid, gEntry] of Object.entries(linkStore.guilds)) {
+                if (gEntry === cache) { gid = candidateGid; break; }
+            }
+            if (gid) linkStore.cacheToGuildId.set(cache, gid);
+        }
         const url = getDiscordOrigin() + '/users/' + userId;
         if (cache.users[k] !== url) {
             cache.users[k] = url;
+            if (gid) linkStore.dirtyUserKeys.add(gid + '\x1f' + k);
             cache.updatedAt = Date.now();
             linkStore.dirty = true;
             return true;
@@ -1005,7 +1472,7 @@
         );
     }
 
-    const NON_SECRET_LITERALS_RX = /^(?:true|false|null|none|nil|undefined|nan|string|number|boolean|bool|int|integer|str|object|any|void|unknown|empty|redacted|\[redacted\]|example|changeme|placeholder|your[_-].+|some[a-z]+)$/i;
+    const NON_SECRET_LITERALS_RX = /^(?:true|false|null|none|nil|undefined|nan|string|number|boolean|bool|int|integer|str|object|any|void|unknown|empty|redacted|example|changeme|placeholder|your[_-].+|some[a-z]+|0x[0-9a-f]{8}|\d{1,5})$/i;
     const CODE_REF_VALUE_RX = /^(?:process\.env\.|import\.meta\.env\.|os\.environ|env\.|config\.|settings\.|this\.|self\.|\$[A-Za-z_{]|\{\{)/i;
 
     function redactSecrets(text) {
@@ -1018,10 +1485,14 @@
             /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]{1,16384}?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/g,
             '[REDACTED_PRIVATE_KEY]'
         );
-        // 2. Discord webhook URLs
+        // 2. Discord webhook URLs (versioned /api/v10/webhooks/... and /slack, /github suffixes) & Slack incoming webhooks
         out = out.replace(
-            /https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/webhooks\/\d{15,22}\/[A-Za-z0-9_-]{30,128}/gi,
+            /https?:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/(?:v\d{1,2}\/)?webhooks\/\d{15,22}\/[A-Za-z0-9_-]{24,128}(?:\/(?:slack|github))?/gi,
             'https://discord.com/api/webhooks/[REDACTED]'
+        );
+        out = out.replace(
+            /https?:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{8,12}\/B[A-Z0-9]{8,12}\/[A-Za-z0-9]{20,48}/g,
+            'https://hooks.slack.com/services/[REDACTED]'
         );
         // 3. HTTP Basic-Auth credentials embedded in URLs
         out = out.replace(
@@ -1053,11 +1524,21 @@
                 return prefix + '[REDACTED]';
             }
         );
-        // 6. Key-value & JSON credentials (supports plain, single/double-quoted, JSON {"token": "..."}, env vars; skips <Tag=Val> and non-secret literals)
+        // 6a. URL query-string and fragment credentials (stop at & or # so adjacent query params like &state=1 stay intact)
         out = out.replace(
-            /(^|[^<\w])((?:[A-Za-z0-9_]{0,32}_)?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd)["']?\s*[:=]\s*["']?)([^\s"';,<>`{}()\[\]]{4,256})/gi,
+            /([?&#](?:[A-Za-z0-9_]{0,32}_)?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|pwd|pw)=)([^\s"';,<>`{}()&#]{4,256})/gi,
+            (match, prefix, val) => {
+                if (/^\[REDACTED(?:_[A-Z_]+)?\]$/i.test(val) || NON_SECRET_LITERALS_RX.test(val) || CODE_REF_VALUE_RX.test(val)) {
+                    return match;
+                }
+                return prefix + '[REDACTED]';
+            }
+        );
+        // 6b. General key-value & JSON credentials (allows # and & inside plain-text passwords; skips <Tag=Val>, 32-bit hex FormIDs, and short counts)
+        out = out.replace(
+            /(^|[^<\w?&#])((?:[A-Za-z0-9_]{0,32}_)?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|pwd|pw)["']?\s*[:=]\s*["']?)([^\s"';,<>`{}()]{4,256})/gi,
             (match, lead, prefix, val) => {
-                if (lead === '<' || NON_SECRET_LITERALS_RX.test(val) || CODE_REF_VALUE_RX.test(val)) {
+                if (lead === '<' || /^\[REDACTED(?:_[A-Z_]+)?\]$/i.test(val) || NON_SECRET_LITERALS_RX.test(val) || CODE_REF_VALUE_RX.test(val)) {
                     return match;
                 }
                 return lead + prefix + '[REDACTED]';
@@ -1070,32 +1551,68 @@
         return state.redactSecrets ? redactSecrets(text) : String(text || '');
     }
 
+    function redactUrlPreservingDiscordSignedParams(rawUrl) {
+        const s = String(rawUrl || '').trim();
+        if (!s) {
+            return '';
+        }
+        if (!isDiscordAttachmentUrl(s)) {
+            return redactSecrets(s);
+        }
+        const hashIdx = s.indexOf('#');
+        const hashPart = hashIdx >= 0 ? redactSecrets(s.slice(hashIdx)) : '';
+        const noHash = hashIdx >= 0 ? s.slice(0, hashIdx) : s;
+        const qIdx = noHash.indexOf('?');
+        if (qIdx < 0) {
+            return redactSecrets(noHash) + hashPart;
+        }
+        const basePart = redactSecrets(noHash.slice(0, qIdx));
+        const queryPart = noHash.slice(qIdx + 1);
+        const keptParams = [];
+        for (const seg of queryPart.split('&')) {
+            if (!seg) {
+                continue;
+            }
+            const eqIdx = seg.indexOf('=');
+            if (eqIdx < 0) {
+                keptParams.push(redactSecrets(seg));
+                continue;
+            }
+            const k = seg.slice(0, eqIdx);
+            const v = seg.slice(eqIdx + 1);
+            const lk = k.toLowerCase();
+            if ((lk === 'ex' || lk === 'is' || lk === 'hm') && /^[A-Za-z0-9_-]{1,128}$/.test(v)) {
+                keptParams.push(k + '=' + v);
+            } else {
+                keptParams.push(redactSecrets('?' + seg).slice(1));
+            }
+        }
+        return basePart + (keptParams.length ? ('?' + keptParams.join('&')) : '') + hashPart;
+    }
+
     function maybeRedactUrl(url) {
         const s = String(url || '').trim();
         if (!s) {
             return '';
         }
-        if (isDiscordAttachmentUrl(s)) {
-            return s;
-        }
-        return state.redactSecrets ? redactSecrets(s) : s;
+        return state.redactSecrets ? redactUrlPreservingDiscordSignedParams(s) : s;
     }
 
     function redactMarkdownPreservingAttachments(mdText) {
         const placeholders = [];
         const masked = String(mdText || '').replace(
-            /https?:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/(?:ephemeral-)?attachments\/[^\s)"'<>]+/gi,
-            (m) => {
+            /(^|[\s(<\[])(https?:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/(?:ephemeral-)?attachments\/[^\s)"'<>]+)/gi,
+            (full, lead, url) => {
                 const token = '__DC_ATT_URL_' + placeholders.length + '__';
-                placeholders.push(m);
-                return token;
+                placeholders.push(redactUrlPreservingDiscordSignedParams(url));
+                return lead + token;
             }
         );
         const redacted = redactSecrets(masked);
         return redacted.replace(/__DC_ATT_URL_(\d+)__/g, (_, idx) => placeholders[Number(idx)] || '');
     }
 
-    // Safely redacts serialized HTML by unescaping -> redacting -> re-escaping ONLY text segments and href values (never corrupts tags/entities)
+    // Safely redacts serialized HTML by unescaping -> redacting -> re-escaping text segments, href, src (preserving only Discord signed params), and metadata attributes
     function redactSerializedHtml(htmlStr) {
         if (!htmlStr) {
             return '';
@@ -1104,10 +1621,14 @@
             if (textPart) {
                 return escapeHtml(redactSecrets(unescapeHtml(textPart)));
             }
-            if (tag && /\bhref="[^"]*"/i.test(tag)) {
-                return tag.replace(/\bhref="([^"]*)"/i, (attr, encHref) => {
+            if (!tag) {
+                return match;
+            }
+            let updatedTag = tag;
+            if (/\bhref="[^"]*"/i.test(updatedTag)) {
+                updatedTag = updatedTag.replace(/\bhref="([^"]*)"/i, (attr, encHref) => {
                     const rawHref = unescapeHtml(encHref);
-                    const redHref = redactSecrets(rawHref);
+                    const redHref = redactUrlPreservingDiscordSignedParams(rawHref);
                     if (redHref === rawHref) {
                         return attr;
                     }
@@ -1115,8 +1636,110 @@
                     return 'href="' + escapeHtml(safe || '#') + '"';
                 });
             }
-            return tag;
+            if (/\bsrc="[^"]*"/i.test(updatedTag)) {
+                updatedTag = updatedTag.replace(/\bsrc="([^"]*)"/i, (attr, encSrc) => {
+                    const rawSrc = unescapeHtml(encSrc);
+                    const redSrc = redactUrlPreservingDiscordSignedParams(rawSrc);
+                    if (redSrc === rawSrc) {
+                        return attr;
+                    }
+                    const safe = safeHttpUrl(redSrc);
+                    return 'src="' + escapeHtml(safe || '') + '"';
+                });
+            }
+            for (const attrName of ['data-mention-name', 'data-filter-author', 'data-tip', 'alt']) {
+                const attrRx = new RegExp('\\b' + attrName + '="([^"]*)"', 'i');
+                if (attrRx.test(updatedTag)) {
+                    updatedTag = updatedTag.replace(attrRx, (attr, encVal) => {
+                        const rawVal = unescapeHtml(encVal);
+                        const redVal = redactSecrets(rawVal);
+                        if (redVal === rawVal) {
+                            return attr;
+                        }
+                        return attrName + '="' + escapeHtml(redVal) + '"';
+                    });
+                }
+            }
+            return updatedTag;
         });
+    }
+
+    function extractCodeLanguage(codeEl) {
+        if (!codeEl || !codeEl.className) {
+            return '';
+        }
+        const cls = String(codeEl.className);
+        const langMatch = cls.match(/(?:^|\s)language-([a-z0-9_+#.-]+)/i);
+        if (langMatch && langMatch[1]) {
+            const tok = langMatch[1].replace(/[.,;]+$/, '');
+            if (tok && tok.toLowerCase() !== 'hljs') {
+                return tok;
+            }
+        }
+        const tokens = cls.split(/\s+/).filter(Boolean);
+        const hljsIdx = tokens.findIndex((t) => t.toLowerCase() === 'hljs');
+        if (hljsIdx >= 0) {
+            for (let i = hljsIdx + 1; i < tokens.length; i++) {
+                const tok = tokens[i];
+                if (/^[a-z][a-z0-9_+#.-]*$/i.test(tok) && !/_[a-z0-9]{5,6}$/i.test(tok) && tok.toLowerCase() !== 'hljs') {
+                    return tok;
+                }
+            }
+        }
+        return '';
+    }
+
+    function computeDynamicFence(rawCode) {
+        let maxRun = 0;
+        const matches = String(rawCode || '').match(/`+/g);
+        if (matches) {
+            for (const m of matches) {
+                if (m.length > maxRun) {
+                    maxRun = m.length;
+                }
+            }
+        }
+        return '`'.repeat(Math.max(3, maxRun + 1));
+    }
+
+    function collapseExcessBlankLinesOutsideFences(mdText) {
+        const lines = String(mdText || '').split('\n');
+        const out = [];
+        let inFence = false;
+        let fenceChar = '';
+        let fenceLen = 0;
+        let blankRun = 0;
+        for (const line of lines) {
+            if (!inFence) {
+                const openMatch = line.match(/^\s*(`{3,}|~{3,})/);
+                if (openMatch) {
+                    inFence = true;
+                    fenceChar = openMatch[1][0];
+                    fenceLen = openMatch[1].length;
+                    blankRun = 0;
+                    out.push(line);
+                    continue;
+                }
+                if (line.trim() === '') {
+                    blankRun++;
+                    if (blankRun <= 1) {
+                        out.push('');
+                    }
+                } else {
+                    blankRun = 0;
+                    out.push(line);
+                }
+            } else {
+                out.push(line);
+                const trimmed = line.trim();
+                if (trimmed.length >= fenceLen && new RegExp('^' + fenceChar + '{' + fenceLen + ',}$').test(trimmed)) {
+                    inFence = false;
+                    fenceChar = '';
+                    fenceLen = 0;
+                }
+            }
+        }
+        return out.join('\n').trim();
     }
 
     function isHiddenAssistiveNode(el) {
@@ -1130,7 +1753,7 @@
         return false;
     }
 
-    function serializeNodeToMarkdown(node, inMention) {
+    function serializeNodeToMarkdown(node, inMention, inSpoiler) {
         if (!node) {
             return '';
         }
@@ -1165,15 +1788,10 @@
         }
         if (tag === 'PRE') {
             const codeEl = node.querySelector('code');
-            const rawCode = (codeEl ? codeEl.textContent : node.textContent) || '';
-            let lang = '';
-            if (codeEl && codeEl.className) {
-                const m = String(codeEl.className).match(/language-([a-z0-9_+-]+)/i);
-                if (m) {
-                    lang = m[1];
-                }
-            }
-            return '\n```' + lang + '\n' + rawCode.replace(/\u2060/g, '').replace(/\n+$/, '') + '\n```\n';
+            const rawCode = ((codeEl ? codeEl.textContent : node.textContent) || '').replace(/\u2060/g, '').replace(/\n+$/, '');
+            const lang = extractCodeLanguage(codeEl);
+            const fence = computeDynamicFence(rawCode);
+            return '\n' + fence + lang + '\n' + rawCode + '\n' + fence + '\n';
         }
         if (tag === 'CODE') {
             return '`' + (node.textContent || '').replace(/\u2060/g, '') + '`';
@@ -1190,10 +1808,12 @@
             return '[' + label + '](' + safeHref + ')';
         }
 
+        const isSpoilerEl = (tag === 'SPAN' || tag === 'DIV') && (/spoiler/i.test(cls) || /spoiler/i.test(node.getAttribute('aria-label') || ''));
         const childInMention = Boolean(inMention || (/mention/i.test(cls) && tag === 'SPAN'));
+        const childInSpoiler = Boolean(inSpoiler || isSpoilerEl);
         let inner = '';
         for (const child of node.childNodes) {
-            const part = serializeNodeToMarkdown(child, childInMention);
+            const part = serializeNodeToMarkdown(child, childInMention, childInSpoiler);
             if (part === ' \u203A ' && (!inner.trim() || inner.endsWith(' \u203A '))) {
                 continue;
             }
@@ -1201,6 +1821,13 @@
         }
         if (childInMention && !inMention) {
             inner = inner.replace(/\s*\u203A\s*$/, '');
+        }
+        if (isSpoilerEl) {
+            if (inSpoiler) {
+                return inner;
+            }
+            const cleanSpoiler = inner.replace(/^\|\||\|\|$/g, '');
+            return '||' + cleanSpoiler + '||';
         }
 
         if (tag === 'H1' || tag === 'H2' || tag === 'H3') {
@@ -1267,15 +1894,9 @@
         if (tag === 'PRE') {
             const codeEl = node.querySelector('code');
             const rawCode = ((codeEl ? codeEl.textContent : node.textContent) || '').replace(/\u2060/g, '');
-            let lang = '';
-            if (codeEl && codeEl.className) {
-                const m = String(codeEl.className).match(/language-([a-z0-9_+-]+)/i);
-                if (m) {
-                    lang = m[1];
-                }
-            }
+            const lang = extractCodeLanguage(codeEl);
             const langBadge = lang ? '<div class="code-lang">' + escapeHtml(lang) + '</div>' : '';
-            return '<div class="code-wrap">' + langBadge + '<pre><code>' + escapeHtml(rawCode.replace(/\n+$/, '')) + '</code></pre></div>';
+            return '<div class="code-wrap">' + langBadge + '<pre data-fidelity-island="true"><code>' + escapeHtml(rawCode.replace(/\n+$/, '')) + '</code></pre></div>';
         }
         if (tag === 'CODE') {
             return '<code class="inline-code">' + escapeHtml((node.textContent || '').replace(/\u2060/g, '')) + '</code>';
@@ -1296,7 +1917,7 @@
         }
 
         const isMentionSpan = /mention/i.test(cls) && tag === 'SPAN';
-        const isSpoilerEl = /spoiler/i.test(cls) && (tag === 'SPAN' || tag === 'DIV');
+        const isSpoilerEl = (tag === 'SPAN' || tag === 'DIV') && (/spoiler/i.test(cls) || /spoiler/i.test(node.getAttribute('aria-label') || ''));
         const nextCtx = {
             inMention: stateCtx.inMention || isMentionSpan,
             inSpoiler: stateCtx.inSpoiler || isSpoilerEl
@@ -1380,18 +2001,231 @@
             Array.from(liEl.querySelectorAll('[id^="message-accessories-"]')).find(
                 (el) => !el.closest('[id^="message-reply-context-"]')
             );
-        if (!acc) {
-            return { notes: [], attachments: [], embeds: [], invites: [], reactions: [] };
-        }
-
         const notes = [];
         const attachments = [];
         const embeds = [];
         const invites = [];
         const reactions = [];
+        const polls = [];
+        const forwards = [];
+        const stickers = [];
+        const voiceMessages = [];
         const seenUrls = new Set();
         const seenEmbedKeys = new Set();
         const inviteContainers = new Set();
+        const forwardContainers = new Set();
+        const pollContainers = new Set();
+        const stickerContainers = new Set();
+
+        function isInsideSet(el, elSet) {
+            for (const c of elSet) {
+                if (c === el || c.contains(el)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function decodeBasename(urlStr, fallback) {
+            const cleanPath = String(urlStr || '').split('?')[0].split('#')[0];
+            const rawBase = cleanPath.split('/').pop() || '';
+            return tryDecodeUriComponent(rawBase) || fallback;
+        }
+
+        // Stickers may live inside #message-accessories-* or directly in liEl outside reply context (skip forwarded cards)
+        const isInForwardedCard = (el) => Boolean(el.closest('[class*="messageSnapshot"], [class*="forwarded"]'));
+        const stickerCandidates = Array.from(
+            (acc || liEl).querySelectorAll('[data-type="sticker"], [class*="stickerAsset"], [class*="clickableSticker"]')
+        ).filter((el) => !el.closest('[id^="message-reply-context-"]') && !isInForwardedCard(el));
+        if (acc && acc !== liEl) {
+            const outerStickers = Array.from(liEl.querySelectorAll('[data-type="sticker"], [class*="stickerAsset"], [class*="clickableSticker"]')).filter(
+                (el) => !acc.contains(el) && !el.closest('[id^="message-reply-context-"]') && !isInForwardedCard(el)
+            );
+            stickerCandidates.push(...outerStickers);
+        }
+        const seenStickerNames = new Set();
+        for (const stEl of stickerCandidates) {
+            if (isInsideSet(stEl, stickerContainers)) {
+                continue;
+            }
+            // If an inner stickerAsset/img exists inside a clickableSticker wrapper, still mark the outer wrapper once
+            const img = stEl.tagName === 'IMG' ? stEl : stEl.querySelector('img[src], picture img[src]');
+            const sourceEl = stEl.querySelector('source[srcset]');
+            const srcsetUrl = sourceEl ? String(sourceEl.getAttribute('srcset') || '').trim().split(/\s+/)[0] : '';
+            const rawLabel = (
+                stEl.getAttribute('aria-label') ||
+                (img ? (img.getAttribute('alt') || img.getAttribute('aria-label') || '') : '') ||
+                stEl.getAttribute('data-name') ||
+                stEl.getAttribute('alt') ||
+                ''
+            ).replace(/\u2060/g, '').trim();
+            const cleanName = rawLabel.replace(/^Sticker,\s*/i, '').replace(/,\s*sticker$/i, '').trim() || 'Sticker';
+            const rawSrc = safeHttpUrl((img ? (img.getAttribute('src') || '') : '') || srcsetUrl);
+            const normalizedUrl = rawSrc ? (normalizeDiscordAttachmentUrl(rawSrc) || rawSrc) : '';
+            const srcKey = normalizedUrl ? canonicalMediaKey(normalizedUrl) : ('sticker:' + cleanName.toLowerCase());
+            if (seenStickerNames.has(srcKey)) {
+                stickerContainers.add(stEl);
+                continue;
+            }
+            seenStickerNames.add(srcKey);
+            stickerContainers.add(stEl);
+            const isSpoiler = Boolean(stEl.closest('[class*="spoiler" i]'));
+            const isAnimated = Boolean(
+                stEl.querySelector('canvas') ||
+                /\.(gif|apng|json)$/i.test(normalizedUrl.split('?')[0]) ||
+                /[?&]animated=true(?:&|$)/i.test(rawSrc)
+            );
+            stickers.push({ name: cleanName, url: normalizedUrl, is_animated: isAnimated });
+            notes.push(normalizedUrl ? ('[Sticker: ' + cleanName + '](' + normalizedUrl + ')') : ('[Sticker: ' + cleanName + ']'));
+            if (normalizedUrl && !seenUrls.has(srcKey)) {
+                seenUrls.add(srcKey);
+                attachments.push({
+                    type: 'sticker',
+                    url: normalizedUrl,
+                    raw_url: rawSrc,
+                    canonical_key: srcKey,
+                    name: cleanName,
+                    alt: rawLabel || cleanName,
+                    is_spoiler: isSpoiler,
+                    is_animated: isAnimated
+                });
+            }
+        }
+
+        if (!acc) {
+            return { notes, attachments, embeds, invites, reactions, polls, forwards, stickers, voiceMessages };
+        }
+
+        // 0a. Forwarded messageSnapshots cards inside accessories
+        const fwdCandidates = Array.from(acc.querySelectorAll('[class*="messageSnapshot"], [class*="forwarded"], [id^="message-content-"]'));
+        for (const el of fwdCandidates) {
+            if (isInsideSet(el, forwardContainers)) {
+                continue;
+            }
+            const card = el.closest('[class*="messageSnapshot"], [class*="forwarded"]') || el;
+            if (isInsideSet(card, forwardContainers)) {
+                continue;
+            }
+            if (el.id && el.id.startsWith('message-content-') && card === el) {
+                // Only treat nested message-content as forwarded when it is actually inside accessories
+                if (!acc.contains(el)) {
+                    continue;
+                }
+            }
+            forwardContainers.add(card);
+            const innerContent = card.matches('[id^="message-content-"]')
+                ? card
+                : card.querySelector('[id^="message-content-"], [class*="markup"]');
+            const fwdBody = innerContent
+                ? collapseExcessBlankLinesOutsideFences(serializeNodeToMarkdown(innerContent, false, false))
+                : stripServerTagNoise(card.innerText || '');
+            const originEl = card.querySelector('[class*="origin"], [class*="footer"], [class*="header"], [class*="username"]');
+            const originText = originEl ? stripServerTagNoise(originEl.textContent || '') : '';
+            const fwdMediaUrls = [];
+            for (const mNode of card.querySelectorAll('img[src], video[src], video[poster], audio[src], a[href]')) {
+                const rawM = safeHttpUrl(mNode.getAttribute('src') || mNode.getAttribute('poster') || mNode.getAttribute('href') || '');
+                if (rawM && !/\/(?:avatars|clan-badges|guild-tag-badges|badge-icons|icons)\//i.test(rawM)) {
+                    const normM = normalizeDiscordAttachmentUrl(rawM) || rawM;
+                    if (!fwdMediaUrls.includes(normM)) {
+                        fwdMediaUrls.push(normM);
+                    }
+                }
+            }
+            if (fwdBody || fwdMediaUrls.length) {
+                const header = originText ? ('> [Forwarded: ' + originText + ']') : '> [Forwarded]';
+                const bodyLines = fwdBody ? fwdBody.split('\n').map((l) => '> ' + l) : [];
+                const mediaLines = fwdMediaUrls.map((u) => '> [Media](' + u + ')');
+                notes.push([header].concat(bodyLines, mediaLines).join('\n'));
+                forwards.push({ origin: originText, body: fwdBody, mediaUrls: fwdMediaUrls });
+            }
+        }
+
+        // 0b. Native Polls (validate aria-label matches whole word "poll" plus at least one option element)
+        const pollCandidates = Array.from(acc.querySelectorAll('[class*="pollContainer"], [data-list-id^="poll-"], [aria-label*="poll" i]')).filter((pEl) => {
+            const cls = typeof pEl.className === 'string' ? pEl.className : '';
+            const listId = pEl.getAttribute('data-list-id') || '';
+            if (/pollContainer/i.test(cls) || listId.startsWith('poll-')) {
+                return true;
+            }
+            const aria = pEl.getAttribute('aria-label') || '';
+            return /\bpoll\b/i.test(aria) && Boolean(pEl.querySelector('[class*="answer"], [role="listitem"], li, label'));
+        });
+        for (const pEl of pollCandidates) {
+            if (isInsideSet(pEl, pollContainers)) {
+                continue;
+            }
+            pollContainers.add(pEl);
+            const qEl = pEl.querySelector('[class*="question"], [class*="pollQuestion"], h3, h4, [role="heading"]');
+            let question = qEl ? stripServerTagNoise(qEl.textContent || '') : '';
+            const optionEls = Array.from(pEl.querySelectorAll('[class*="answer"], [role="listitem"], li, label')).filter(
+                (opt) => !opt.querySelector('[class*="answer"], [role="listitem"], li')
+            );
+            const options = [];
+            const seenOpt = new Set();
+            for (const opt of optionEls) {
+                const optText = stripServerTagNoise((opt.innerText || opt.textContent || '').replace(/\s+/g, ' '));
+                if (!optText || optText === question || seenOpt.has(optText.toLowerCase())) {
+                    continue;
+                }
+                seenOpt.add(optText.toLowerCase());
+                const voteEl = opt.querySelector('[class*="votes"], [class*="percentage"], [class*="voteCount"]');
+                const votes = voteEl ? stripServerTagNoise(voteEl.textContent || '') : '';
+                options.push({ label: optText, votes });
+            }
+            if (!question) {
+                const rawLines = (pEl.innerText || '').split(/\r?\n/).map((l) => stripServerTagNoise(l)).filter(Boolean);
+                question = rawLines[0] || (pEl.getAttribute('aria-label') || 'Poll');
+            }
+            if (question || options.length) {
+                polls.push({ question, options });
+                const pLines = ['> [Poll: ' + (question || 'Poll') + ']'];
+                for (const opt of options) {
+                    pLines.push('> - ' + opt.label + (opt.votes && !opt.label.includes(opt.votes) ? (' (' + opt.votes + ')') : ''));
+                }
+                notes.push(pLines.join('\n'));
+            }
+        }
+
+        // 0c. Voice Messages (<audio> or unhydrated voiceMessage container; skip forwarded snapshots)
+        const voiceContainers = new Set();
+        const voiceCandidates = Array.from(acc.querySelectorAll('[class*="voiceMessage"], audio[src], audio source[src]')).filter(
+            (vNode) => !isInsideSet(vNode, forwardContainers)
+        );
+        for (const vNode of voiceCandidates) {
+            const vBox = vNode.closest('[class*="voiceMessage"]') || vNode.closest('audio') || vNode;
+            if (isInsideSet(vBox, voiceContainers)) {
+                continue;
+            }
+            voiceContainers.add(vBox);
+            const audioEl = vBox.tagName === 'AUDIO' ? vBox : vBox.querySelector('audio');
+            const srcNode = (audioEl && audioEl.getAttribute('src')) ? audioEl : vBox.querySelector('audio source[src], source[src]');
+            const rawSrc = safeHttpUrl(srcNode ? (srcNode.getAttribute('src') || '') : '');
+            const durationMatch = String(vBox.innerText || vBox.getAttribute('aria-label') || '').match(/\b(\d{1,2}:\d{2})\b/);
+            const duration = durationMatch ? durationMatch[1] : '';
+            const normSrc = rawSrc ? (normalizeDiscordAttachmentUrl(rawSrc) || rawSrc) : '';
+            const fname = normSrc ? decodeBasename(normSrc, 'voice-message.ogg') : 'voice-message.ogg';
+            voiceMessages.push({ url: normSrc, duration, name: fname });
+            notes.push(
+                '[Voice Message' + (duration ? (' ' + duration) : '') + ']' +
+                (normSrc ? ('(' + normSrc + ')') : '')
+            );
+            if (normSrc) {
+                const srcKey = canonicalMediaKey(normSrc);
+                if (!seenUrls.has(srcKey)) {
+                    seenUrls.add(srcKey);
+                    attachments.push({
+                        type: 'audio',
+                        url: normSrc,
+                        raw_url: rawSrc,
+                        canonical_key: srcKey,
+                        name: fname,
+                        alt: duration ? ('Voice Message (' + duration + ')') : 'Voice Message',
+                        is_spoiler: Boolean(vBox.closest('[class*="spoiler" i]')),
+                        is_animated: false
+                    });
+                }
+            }
+        }
 
         // 0. Discord Server Invite Cards (discord.gg / discord.com/invite)
         const inviteUrlMatch = String(bodyText || '').match(/https?:\/\/(?:www\.)?(?:discord\.gg|discord\.com\/invite)\/[A-Za-z0-9-]+/i);
@@ -1491,6 +2325,9 @@
         // 1. Direct media & file attachments
         const links = acc.querySelectorAll('a[href]');
         for (const a of links) {
+            if (isInsideSet(a, forwardContainers)) {
+                continue;
+            }
             const rawHref = resolveDiscordUrl(a.getAttribute('href') || '');
             if (!rawHref) {
                 continue;
@@ -1506,7 +2343,7 @@
             const label = (a.textContent || '').replace(/\u2060/g, '').trim();
             const isCdn = /cdn\.discordapp\.com|media\.discordapp\.net/i.test(targetUrl);
             const cleanPath = targetUrl.split('?')[0];
-            const fname = label || cleanPath.split('/').pop() || 'attachment';
+            const fname = label || decodeBasename(targetUrl, 'attachment');
 
             if (isCdn && !inEmbed) {
                 const innerImg = a.querySelector('img');
@@ -1550,14 +2387,7 @@
             if (img.closest('article, [class*="embedWrapper"], [class*="embedFull"], [class*="reaction"]')) {
                 continue;
             }
-            let inInvite = false;
-            for (const invEl of inviteContainers) {
-                if (invEl.contains(img)) {
-                    inInvite = true;
-                    break;
-                }
-            }
-            if (inInvite) {
+            if (isInsideSet(img, inviteContainers) || isInsideSet(img, stickerContainers) || isInsideSet(img, forwardContainers) || isInsideSet(img, pollContainers)) {
                 continue;
             }
             const rawSrc = safeHttpUrl(img.getAttribute('src') || '');
@@ -1577,7 +2407,7 @@
                 seenUrls.add(srcKey);
                 const cleanPath = targetUrl.split('?')[0];
                 const alt = (img.getAttribute('alt') || img.getAttribute('aria-label') || '').replace(/\u2060/g, '').trim();
-                const fname = (alt || cleanPath.split('/').pop() || 'image').replace(/\u2060/g, '');
+                const fname = (alt || decodeBasename(targetUrl, 'image')).replace(/\u2060/g, '');
                 const isSpoiler = Boolean(img.closest('[class*="spoiler" i]'));
                 const isAnimated = /\.(gif|apng)$/i.test(cleanPath) || /[?&]animated=true(?:&|$)/i.test(rawSrc);
                 attachments.push({
@@ -1596,6 +2426,9 @@
 
         const videos = acc.querySelectorAll('video[src], video source[src]');
         for (const v of videos) {
+            if (isInsideSet(v, forwardContainers)) {
+                continue;
+            }
             const rawSrc = safeHttpUrl(v.getAttribute('src') || '');
             if (!rawSrc) {
                 continue;
@@ -1614,7 +2447,7 @@
             );
             const alt = ((videoEl && (videoEl.getAttribute('aria-label') || videoEl.getAttribute('title'))) || '').replace(/\u2060/g, '').trim();
             const isSpoiler = Boolean(v.closest('[class*="spoiler" i]'));
-            const fname = targetUrl.split('?')[0].split('/').pop() || (isGifVideo ? 'animation.mp4' : 'video.mp4');
+            const fname = decodeBasename(targetUrl, isGifVideo ? 'animation.mp4' : 'video.mp4');
             attachments.push({
                 type: isGifVideo ? 'gif' : 'video',
                 url: targetUrl,
@@ -1628,18 +2461,97 @@
             notes.push((isGifVideo ? '[GIF: ' : '[Attachment: ') + fname + '](' + targetUrl + ')');
         }
 
-        // 2. Rich Embeds
+        // 2. Rich Embeds (including paused/unfocused Tenor, Giphy & image-only embeds with empty innerText)
         const embedEls = acc.querySelectorAll('article, [class*="embedWrapper"], [class*="embedFull"]');
         for (const emb of embedEls) {
-            const txt = (emb.innerText || '').replace(/\u2060/g, '').trim().replace(/\n{3,}/g, '\n\n');
-            if (!txt) {
+            if (isInsideSet(emb, forwardContainers)) {
                 continue;
             }
-            const key = txt.slice(0, 90);
+            // Skip outer embedWrapper if it wraps an inner article/embedFull we will visit
+            if (/embedWrapper/i.test(typeof emb.className === 'string' ? emb.className : '') && emb.querySelector('article, [class*="embedFull"]')) {
+                continue;
+            }
+            const txt = (emb.innerText || '').replace(/\u2060/g, '').trim().replace(/\n{3,}/g, '\n\n');
+            const mediaNodes = Array.from(emb.querySelectorAll('img[src], video[src], video source[src], video[poster], a[href]'));
+            let primaryMediaUrl = '';
+            let primaryMediaKind = '';
+            let primaryMediaLabel = '';
+            let isDirectMediaAsset = false;
+            for (const mNode of mediaNodes) {
+                const candidateRaw = mNode.getAttribute('src') || mNode.getAttribute('poster') || mNode.getAttribute('href') || '';
+                const safeCand = safeHttpUrl(candidateRaw);
+                if (!safeCand) {
+                    continue;
+                }
+                const normCand = normalizeDiscordAttachmentUrl(safeCand) || safeCand;
+                const candTag = mNode.tagName.toUpperCase();
+                if (!primaryMediaUrl) {
+                    primaryMediaUrl = normCand;
+                    primaryMediaLabel = (
+                        mNode.getAttribute('aria-label') ||
+                        mNode.getAttribute('alt') ||
+                        emb.getAttribute('aria-label') ||
+                        decodeBasename(normCand, 'media')
+                    ).replace(/\u2060/g, '').trim();
+                    const hasMediaExt = /\.(?:mp4|webm|mov|gif|png|jpe?g|webp|avif)(?:$|\?)/i.test(normCand);
+                    isDirectMediaAsset = candTag === 'VIDEO' || candTag === 'SOURCE' || candTag === 'IMG' || hasMediaExt;
+                    if (candTag === 'VIDEO' || candTag === 'SOURCE' || /\.(mp4|webm|mov)(?:$|\?)/i.test(normCand)) {
+                        primaryMediaKind = /tenor\.com|giphy\.com|klipy\.com|\/gif/i.test(normCand) ? 'gif' : 'video';
+                    } else if (candTag === 'IMG' || /\.(png|jpe?g|gif|webp|avif)(?:$|\?)/i.test(normCand)) {
+                        primaryMediaKind = /\.gif(?:$|\?)/i.test(normCand) ? 'gif' : 'image';
+                    } else {
+                        primaryMediaKind = /tenor\.com|giphy\.com|klipy\.com/i.test(normCand) ? 'gif' : 'image';
+                    }
+                }
+            }
+            const embAria = (emb.getAttribute('aria-label') || '').replace(/\u2060/g, '').trim();
+            if (!txt && !primaryMediaUrl && !embAria) {
+                continue;
+            }
+            const key = txt ? txt.slice(0, 90) : ('media:' + (canonicalMediaKey(primaryMediaUrl) || embAria.toLowerCase()));
             if (seenEmbedKeys.has(key)) {
                 continue;
             }
             seenEmbedKeys.add(key);
+
+            if (!txt) {
+                const displayLabel = primaryMediaLabel || embAria || 'Media Embed';
+                notes.push(
+                    primaryMediaUrl
+                        ? ('[Embed ' + (primaryMediaKind === 'gif' ? 'GIF' : 'Image') + ': ' + displayLabel + '](' + primaryMediaUrl + ')')
+                        : ('[Embed ' + (primaryMediaKind === 'gif' ? 'GIF' : 'Image') + ': ' + displayLabel + ']')
+                );
+                // Only emit an <img/video> attachment for actual media nodes or direct media file URLs (never webpage <a> links)
+                if (primaryMediaUrl && isDirectMediaAsset) {
+                    const mKey = canonicalMediaKey(primaryMediaUrl);
+                    if (!seenUrls.has(mKey)) {
+                        seenUrls.add(mKey);
+                        attachments.push({
+                            type: primaryMediaKind || 'image',
+                            url: primaryMediaUrl,
+                            raw_url: primaryMediaUrl,
+                            canonical_key: mKey,
+                            name: decodeBasename(primaryMediaUrl, displayLabel),
+                            alt: displayLabel,
+                            is_spoiler: Boolean(emb.closest('[class*="spoiler" i]')),
+                            is_animated: primaryMediaKind === 'gif'
+                        });
+                    }
+                }
+                embeds.push({
+                    color: '#4e5058',
+                    provider: /tenor\.com/i.test(primaryMediaUrl) ? 'Tenor' : (/giphy\.com/i.test(primaryMediaUrl) ? 'Giphy' : ''),
+                    author: '',
+                    title: displayLabel,
+                    titleUrl: primaryMediaUrl,
+                    description: '',
+                    fields: [],
+                    thumbnailUrl: '',
+                    imageUrl: (isDirectMediaAsset && primaryMediaKind === 'image') ? primaryMediaUrl : '',
+                    footer: ''
+                });
+                continue;
+            }
 
             const clipped = txt.length > 600 ? txt.slice(0, 600) + '...' : txt;
             notes.push('> [Embed]\n> ' + clipped.split('\n').join('\n> '));
@@ -1717,7 +2629,211 @@
             reactions.push({ emojiAlt, emojiSrc, count });
         }
 
-        return { notes, attachments, embeds, invites, reactions };
+        return { notes, attachments, embeds, invites, reactions, polls, forwards, stickers, voiceMessages };
+    }
+
+    function harvestMessageLi(li, scanCtx) {
+        if (!li || li.nodeType !== Node.ELEMENT_NODE || !li.id) {
+            return { added: false, updated: false };
+        }
+        const idMatch = li.id.match(/^chat-messages-(\d+)-(\d+)$/);
+        if (!idMatch) {
+            return { added: false, updated: false };
+        }
+        const liChannelId = idMatch[1];
+        const messageId = idMatch[2];
+        if (scanCtx.expectedChannelId && liChannelId !== scanCtx.expectedChannelId) {
+            return { added: false, updated: false };
+        }
+        const existing = state.messages.get(messageId);
+
+        // Full FNV-1a fingerprint over author, full content HTML, full accessories HTML, reply text, and edited state
+        const fastContentEl = Array.from(li.querySelectorAll('#message-content-' + messageId)).find(
+            (el) => !el.closest('[id^="message-accessories-"]') && !el.closest('[id^="message-reply-context-"]')
+        ) || null;
+        const fastAccEl = li.querySelector('#message-accessories-' + messageId);
+        const fastReplyEl = li.querySelector('[id^="message-reply-context-"]');
+        const fastAuthorEl = li.querySelector('#message-username-' + messageId);
+        const fastEdited = Boolean(li.querySelector('span[class*="edited_"]'));
+        const fastAvatarEl = Array.from(li.querySelectorAll('img[class*="avatar"]')).find(
+            (el) => !el.closest('[id^="message-reply-context-"]') && !el.closest('[id^="message-accessories-"]')
+        );
+        const fastOuterStickerEl = Array.from(li.querySelectorAll('[data-type="sticker"], [class*="stickerAsset"], [class*="clickableSticker"]')).find(
+            (el) => !el.closest('[id^="message-reply-context-"]') && !el.closest('[id^="message-accessories-"]')
+        );
+        const fpInput =
+            (fastAuthorEl ? (fastAuthorEl.textContent || '') : '') + '\x1f' +
+            (fastAvatarEl ? (fastAvatarEl.getAttribute('src') || '') : '') + '\x1f' +
+            (fastContentEl ? (fastContentEl.innerHTML || '') : '') + '\x1f' +
+            (fastAccEl ? (fastAccEl.innerHTML || '') : '') + '\x1f' +
+            (fastOuterStickerEl ? (fastOuterStickerEl.outerHTML || '') : '') + '\x1f' +
+            (fastReplyEl ? ((fastReplyEl.id || '') + ':' + (fastReplyEl.textContent || '')) : '') + '\x1f' +
+            (fastEdited ? '1' : '0');
+        const fp = fnv1a32(fpInput) + ':' + fpInput.length;
+
+        if (existing && existing.author !== 'Unknown' && state.scannedLiFingerprints.get(li) === fp) {
+            if (existing.isSystem) {
+                scanCtx.lastAuthor = '';
+                scanCtx.lastAvatar = '';
+                scanCtx.lastAuthorColor = '';
+                scanCtx.lastAuthorGradient = '';
+            } else {
+                scanCtx.lastAuthor = existing.author;
+                if (existing.avatarUrl) scanCtx.lastAvatar = existing.avatarUrl;
+                if (existing.authorColor) scanCtx.lastAuthorColor = existing.authorColor;
+                if (existing.authorGradient) scanCtx.lastAuthorGradient = existing.authorGradient;
+            }
+            return { added: false, updated: false };
+        }
+
+        // Detect Discord system notices (pins, group renames, member joins, threads)
+        const isSystemMsg = Boolean(li.querySelector('[class*="systemMessage"]'));
+
+        let author = '';
+        let avatarUrl = '';
+        let authorColor = '';
+        let authorGradient = '';
+
+        if (isSystemMsg) {
+            author = 'System';
+            scanCtx.lastAuthor = '';
+            scanCtx.lastAvatar = '';
+            scanCtx.lastAuthorColor = '';
+            scanCtx.lastAuthorGradient = '';
+        } else {
+            const authorEl =
+                li.querySelector('#message-username-' + messageId + ' [class*="username"]') ||
+                fastAuthorEl ||
+                Array.from(li.querySelectorAll('[id^="message-username-"] [class*="username"], [id^="message-username-"], h3 span[class*="username"]')).find(
+                    (el) => !el.closest('[id^="message-reply-context-"]') && !el.closest('[id^="message-accessories-"]')
+                );
+
+            author = authorEl ? stripServerTagNoise(authorEl.textContent || '').replace(/:+$/, '').trim() : '';
+            if (authorEl) {
+                const styleInfo = extractAuthorVisualStyle(authorEl);
+                authorColor = styleInfo.color;
+                authorGradient = styleInfo.gradient;
+            }
+
+            const avatarImg = Array.from(li.querySelectorAll('img[class*="avatar"]')).find(
+                (el) => !el.closest('[id^="message-reply-context-"]') && !el.closest('[id^="message-accessories-"]')
+            );
+            avatarUrl = safeHttpUrl(avatarImg ? (avatarImg.getAttribute('src') || '') : '');
+
+            if (author) {
+                scanCtx.lastAuthor = author;
+                if (avatarUrl) scanCtx.lastAvatar = avatarUrl;
+                if (authorColor) scanCtx.lastAuthorColor = authorColor;
+                if (authorGradient) scanCtx.lastAuthorGradient = authorGradient;
+            } else if (scanCtx.lastAuthor) {
+                author = scanCtx.lastAuthor;
+                avatarUrl = avatarUrl || scanCtx.lastAvatar;
+                authorColor = authorColor || scanCtx.lastAuthorColor;
+                authorGradient = authorGradient || scanCtx.lastAuthorGradient;
+            } else {
+                const fiberAuthor = extractAuthorFromReactFiber(li, messageId);
+                if (fiberAuthor) {
+                    author = fiberAuthor;
+                    scanCtx.lastAuthor = fiberAuthor;
+                } else if (existing) {
+                    author = existing.author;
+                    avatarUrl = avatarUrl || existing.avatarUrl || '';
+                    authorColor = authorColor || existing.authorColor || '';
+                    authorGradient = authorGradient || existing.authorGradient || '';
+                } else {
+                    author = 'Unknown';
+                }
+            }
+        }
+
+        // Optional BOT / APP badge
+        const badgeEl = li.querySelector('h3 span[class*="botTag"]');
+        const badge = badgeEl ? (badgeEl.textContent || '').trim() : '';
+
+        // Timestamp (exclude any timestamp inside reply preview or forwarded accessories)
+        const timeEl = Array.from(li.querySelectorAll('time[datetime]')).find(
+            (el) => !el.closest('[id^="message-reply-context-"]') && !el.closest('[id^="message-accessories-"]')
+        ) || li.querySelector('time[datetime]');
+        const isoTs = timeEl ? (timeEl.getAttribute('datetime') || '') : '';
+        const displayTs = isoTs ? formatLocal24h(isoTs) : (timeEl ? (timeEl.textContent || '').trim() : '');
+
+        // Reply preview with causal parent snowflake resolution (never ownMessageId)
+        let replyLine = '';
+        let replyMeta = null;
+        const replyEl = fastReplyEl;
+        if (replyEl) {
+            const parentTargetId = extractReplyTargetSnowflake(li, replyEl, messageId);
+            const replyAuthorEl = replyEl.querySelector('[class*="username"]');
+            const replyAvatarEl = replyEl.querySelector('img[class*="replyAvatar"], img[class*="avatar"]');
+            const replyText = stripServerTagNoise((replyEl.innerText || '').replace(/\s+/g, ' '));
+            if (replyText) {
+                replyLine = '> Replying to: ' + replyText;
+                replyMeta = {
+                    targetId: isValidParentSnowflake(parentTargetId, messageId) ? parentTargetId : '',
+                    author: replyAuthorEl ? stripServerTagNoise(replyAuthorEl.textContent || '').replace(/:+$/, '').trim() : '',
+                    avatarUrl: safeHttpUrl(replyAvatarEl ? (replyAvatarEl.getAttribute('src') || '') : ''),
+                    text: replyText
+                };
+            }
+        }
+
+        // Main message content (exclude forwarded content inside #message-accessories-* and reply previews)
+        const contentEl =
+            fastContentEl ||
+            Array.from(li.querySelectorAll('[id^="message-content-"]')).find(
+                (el) => !el.closest('[id^="message-reply-context-"]') && !el.closest('[id^="message-accessories-"]')
+            );
+        let body = contentEl ? serializeNodeToMarkdown(contentEl, false, false) : '';
+        body = collapseExcessBlankLinesOutsideFences(body);
+        let bodyHtml = contentEl ? serializeNodeToRichHtml(contentEl).trim() : '';
+        if (isSystemMsg) {
+            body = cleanSystemNoticeText(body);
+            bodyHtml = escapeHtml(body);
+        }
+
+        // Attachments, embeds, stickers, polls, forwards, voice messages, and reactions
+        const accData = extractAccessories(li, messageId, body);
+        if (!body && accData.notes.length === 0 && !replyLine) {
+            return { added: false, updated: false };
+        }
+
+        const record = {
+            id: messageId,
+            isSystem: isSystemMsg,
+            author: author !== 'Unknown' ? author : (existing ? existing.author : 'Unknown'),
+            avatarUrl: avatarUrl || (existing ? existing.avatarUrl : ''),
+            authorColor: authorColor || (existing ? existing.authorColor : ''),
+            authorGradient: authorGradient || (existing ? existing.authorGradient : ''),
+            badge: badge || (existing ? existing.badge : ''),
+            isoTs: isoTs || (existing ? existing.isoTs : ''),
+            displayTs: displayTs || (existing ? existing.displayTs : ''),
+            replyLine: replyLine || (existing ? existing.replyLine : ''),
+            replyMeta: replyMeta || (existing ? existing.replyMeta : null),
+            body: body || (existing ? existing.body : ''),
+            bodyHtml: bodyHtml || (existing ? existing.bodyHtml : ''),
+            accessories: accData.notes.length ? accData.notes : (existing ? existing.accessories : []),
+            attachments: accData.attachments.length ? accData.attachments : (existing ? existing.attachments : []),
+            embeds: accData.embeds.length ? accData.embeds : (existing ? existing.embeds : []),
+            invites: accData.invites.length ? accData.invites : (existing ? (existing.invites || []) : []),
+            reactions: accData.reactions.length ? accData.reactions : (existing ? existing.reactions : []),
+            polls: accData.polls.length ? accData.polls : (existing ? (existing.polls || []) : []),
+            forwards: accData.forwards.length ? accData.forwards : (existing ? (existing.forwards || []) : []),
+            stickers: accData.stickers.length ? accData.stickers : (existing ? (existing.stickers || []) : []),
+            voiceMessages: accData.voiceMessages.length ? accData.voiceMessages : (existing ? (existing.voiceMessages || []) : [])
+        };
+
+        if (!state.capturedChannelUrl || state.messages.size === 0) {
+            state.capturedChannelUrl = location.href;
+            state.channelBaseUrl = getChannelBaseUrl(location.href);
+        }
+        state.messages.set(messageId, record);
+        if (record.author !== 'Unknown') {
+            state.scannedLiFingerprints.set(li, fp);
+        }
+        if (!existing || existing.avatarUrl !== record.avatarUrl || existing.author !== record.author) {
+            indexUserFromRecord(record, scanCtx.guildId);
+        }
+        return { added: !existing, updated: Boolean(existing) };
     }
 
     function scanVisibleMessages() {
@@ -1731,196 +2847,25 @@
             return 0;
         }
 
+        const expectedRoute = parseDiscordChannelRoute(state.capturedChannelUrl || location.href);
+        const scanCtx = {
+            expectedChannelId: expectedRoute.channelId || '',
+            guildId: getCurrentGuildId(state.capturedChannelUrl || location.href),
+            lastAuthor: '',
+            lastAvatar: '',
+            lastAuthorColor: '',
+            lastAuthorGradient: ''
+        };
+
         let added = 0;
-        let lastAuthor = '';
-        let lastAvatar = '';
-        let lastAuthorColor = '';
-        let lastAuthorGradient = '';
         state.channelTitle = getChannelLabel();
-        const guildId = getCurrentGuildId(state.capturedChannelUrl || location.href);
         harvestDomLinks(false);
+        state.lastScanPerfMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
 
         for (const li of items) {
-            const idMatch = li.id.match(/^chat-messages-(\d+)-(\d+)$/);
-            if (!idMatch) {
-                continue;
-            }
-            const messageId = idMatch[2];
-            const existing = state.messages.get(messageId);
-
-            // Fast-path skip for already-captured DOM nodes whose content, media URLs, and reaction counts are unchanged
-            const fastContentEl = li.querySelector('#message-content-' + messageId);
-            const fastAccEl = li.querySelector('#message-accessories-' + messageId);
-            const fastReplyEl = li.querySelector('[id^="message-reply-context-"]');
-            const fastAuthorEl = li.querySelector('#message-username-' + messageId);
-            const fastEdited = Boolean(li.querySelector('span[class*="edited_"]'));
-            const fastText = fastContentEl ? (fastContentEl.textContent || '') : '';
-            let accSig = '0';
-            if (fastAccEl) {
-                const accMedia = fastAccEl.querySelectorAll('img[src], video[src], a[href]');
-                let mediaLen = 0;
-                for (const mNode of accMedia) {
-                    mediaLen += ((mNode.getAttribute('src') || mNode.getAttribute('href') || '').length);
-                }
-                const accText = fastAccEl.textContent || '';
-                accSig = fastAccEl.childElementCount + ':' + accMedia.length + ':' + mediaLen + ':' + accText.length + ':' + accText.slice(0, 32) + ':' + accText.slice(-32);
-            }
-            const fp = (fastAuthorEl ? (fastAuthorEl.textContent || '') : '') + '|' +
-                fastText.length + ':' + fastText.slice(0, 24) + ':' + fastText.slice(-24) + '|' +
-                accSig + '|' +
-                (fastReplyEl ? fastReplyEl.id : '') + '|' +
-                (fastEdited ? '1' : '0');
-
-            if (existing && existing.author !== 'Unknown' && state.scannedLiFingerprints.get(li) === fp) {
-                if (!existing.isSystem) {
-                    lastAuthor = existing.author;
-                    if (existing.avatarUrl) lastAvatar = existing.avatarUrl;
-                    if (existing.authorColor) lastAuthorColor = existing.authorColor;
-                    if (existing.authorGradient) lastAuthorGradient = existing.authorGradient;
-                }
-                continue;
-            }
-
-            // Detect Discord system notices (pins, group renames, member joins, threads)
-            const isSystemMsg = Boolean(li.querySelector('[class*="systemMessage"]'));
-
-            let author = '';
-            let avatarUrl = '';
-            let authorColor = '';
-            let authorGradient = '';
-
-            if (isSystemMsg) {
-                author = 'System';
-            } else {
-                const authorEl =
-                    li.querySelector('#message-username-' + messageId + ' [class*="username"]') ||
-                    fastAuthorEl ||
-                    Array.from(li.querySelectorAll('[id^="message-username-"] [class*="username"], [id^="message-username-"], h3 span[class*="username"]')).find(
-                        (el) => !el.closest('[id^="message-reply-context-"]')
-                    );
-
-                author = authorEl ? stripServerTagNoise(authorEl.textContent || '').replace(/:+$/, '').trim() : '';
-                if (authorEl) {
-                    const styleInfo = extractAuthorVisualStyle(authorEl);
-                    authorColor = styleInfo.color;
-                    authorGradient = styleInfo.gradient;
-                }
-
-                const avatarImg = Array.from(li.querySelectorAll('img[class*="avatar"]')).find(
-                    (el) => !el.closest('[id^="message-reply-context-"]')
-                );
-                avatarUrl = safeHttpUrl(avatarImg ? (avatarImg.getAttribute('src') || '') : '');
-
-                if (author) {
-                    lastAuthor = author;
-                    if (avatarUrl) {
-                        lastAvatar = avatarUrl;
-                    }
-                    if (authorColor) {
-                        lastAuthorColor = authorColor;
-                    }
-                    if (authorGradient) {
-                        lastAuthorGradient = authorGradient;
-                    }
-                } else if (lastAuthor) {
-                    author = lastAuthor;
-                    avatarUrl = avatarUrl || lastAvatar;
-                    authorColor = authorColor || lastAuthorColor;
-                    authorGradient = authorGradient || lastAuthorGradient;
-                } else if (existing) {
-                    author = existing.author;
-                    avatarUrl = avatarUrl || existing.avatarUrl || '';
-                    authorColor = authorColor || existing.authorColor || '';
-                    authorGradient = authorGradient || existing.authorGradient || '';
-                } else {
-                    author = 'Unknown';
-                }
-            }
-
-            // Optional BOT / APP badge
-            const badgeEl = li.querySelector('h3 span[class*="botTag"]');
-            const badge = badgeEl ? (badgeEl.textContent || '').trim() : '';
-
-            // Timestamp (exclude any timestamp inside reply preview)
-            const timeEl = Array.from(li.querySelectorAll('time[datetime]')).find(
-                (el) => !el.closest('[id^="message-reply-context-"]')
-            ) || li.querySelector('time[datetime]');
-            const isoTs = timeEl ? (timeEl.getAttribute('datetime') || '') : '';
-            const displayTs = isoTs ? formatLocal24h(isoTs) : (timeEl ? (timeEl.textContent || '').trim() : '');
-
-            // Reply preview
-            let replyLine = '';
-            let replyMeta = null;
-            const replyEl = fastReplyEl;
-            if (replyEl) {
-                const replyIdMatch = (replyEl.id || '').match(/message-reply-context-(\d+)/);
-                const replyAuthorEl = replyEl.querySelector('[class*="username"]');
-                const replyAvatarEl = replyEl.querySelector('img[class*="replyAvatar"], img[class*="avatar"]');
-                const replyText = stripServerTagNoise((replyEl.innerText || '').replace(/\s+/g, ' '));
-                if (replyText) {
-                    replyLine = '> Replying to: ' + replyText;
-                    replyMeta = {
-                        targetId: replyIdMatch ? replyIdMatch[1] : '',
-                        author: replyAuthorEl ? stripServerTagNoise(replyAuthorEl.textContent || '').replace(/:+$/, '').trim() : '',
-                        avatarUrl: safeHttpUrl(replyAvatarEl ? (replyAvatarEl.getAttribute('src') || '') : ''),
-                        text: replyText
-                    };
-                }
-            }
-
-            // Main message content
-            const contentEl =
-                fastContentEl ||
-                Array.from(li.querySelectorAll('[id^="message-content-"]')).find(
-                    (el) => !el.closest('[id^="message-reply-context-"]')
-                );
-            let body = contentEl ? serializeNodeToMarkdown(contentEl, false) : '';
-            body = body.replace(/\n{3,}/g, '\n\n').trim();
-            let bodyHtml = contentEl ? serializeNodeToRichHtml(contentEl).trim() : '';
-            if (isSystemMsg) {
-                body = cleanSystemNoticeText(body);
-                bodyHtml = escapeHtml(body);
-            }
-
-            // Attachments, embeds, and reactions
-            const accData = extractAccessories(li, messageId, body);
-            if (!body && accData.notes.length === 0 && !replyLine) {
-                continue;
-            }
-
-            const record = {
-                id: messageId,
-                isSystem: isSystemMsg,
-                author: author !== 'Unknown' ? author : (existing ? existing.author : 'Unknown'),
-                avatarUrl: avatarUrl || (existing ? existing.avatarUrl : ''),
-                authorColor: authorColor || (existing ? existing.authorColor : ''),
-                authorGradient: authorGradient || (existing ? existing.authorGradient : ''),
-                badge: badge || (existing ? existing.badge : ''),
-                isoTs: isoTs || (existing ? existing.isoTs : ''),
-                displayTs: displayTs || (existing ? existing.displayTs : ''),
-                replyLine: replyLine || (existing ? existing.replyLine : ''),
-                replyMeta: replyMeta || (existing ? existing.replyMeta : null),
-                body: body || (existing ? existing.body : ''),
-                bodyHtml: bodyHtml || (existing ? existing.bodyHtml : ''),
-                accessories: accData.notes.length ? accData.notes : (existing ? existing.accessories : []),
-                attachments: accData.attachments.length ? accData.attachments : (existing ? existing.attachments : []),
-                embeds: accData.embeds.length ? accData.embeds : (existing ? existing.embeds : []),
-                invites: accData.invites.length ? accData.invites : (existing ? (existing.invites || []) : []),
-                reactions: accData.reactions.length ? accData.reactions : (existing ? existing.reactions : [])
-            };
-
-            if (!existing) {
+            const res = harvestMessageLi(li, scanCtx);
+            if (res.added) {
                 added++;
-            }
-            if (!state.capturedChannelUrl || state.messages.size === 0) {
-                state.capturedChannelUrl = location.href;
-            }
-            state.messages.set(messageId, record);
-            if (record.author !== 'Unknown') {
-                state.scannedLiFingerprints.set(li, fp);
-            }
-            if (!existing || existing.avatarUrl !== record.avatarUrl || existing.author !== record.author) {
-                indexUserFromRecord(record, guildId);
             }
         }
 
@@ -1937,11 +2882,52 @@
         const target = document.querySelector('main') || document.querySelector('ol[data-list-id="chat-messages"]') || document.body;
         state.observedTarget = target;
         state.observer = new MutationObserver((mutations) => {
+            let needsScan = false;
+            let preHarvestChanged = false;
+            const currentBase = getChannelBaseUrl(location.href);
+            const canHarvestRemoved = state.capturing && (
+                state.messages.size === 0 ||
+                !state.capturedChannelUrl ||
+                !currentBase ||
+                currentBase === getChannelBaseUrl(state.capturedChannelUrl)
+            );
+            const expectedRoute = canHarvestRemoved ? parseDiscordChannelRoute(state.capturedChannelUrl || location.href) : null;
+            const removedCtx = canHarvestRemoved ? {
+                expectedChannelId: expectedRoute.channelId || '',
+                guildId: getCurrentGuildId(state.capturedChannelUrl || location.href),
+                lastAuthor: '',
+                lastAvatar: '',
+                lastAuthorColor: '',
+                lastAuthorGradient: ''
+            } : null;
+
             for (const m of mutations) {
-                if ((m.addedNodes && m.addedNodes.length > 0) || m.type === 'characterData' || m.type === 'attributes') {
-                    scheduleScan();
-                    return;
+                if (canHarvestRemoved && m.removedNodes && m.removedNodes.length > 0) {
+                    for (const node of m.removedNodes) {
+                        if (!node || node.nodeType !== Node.ELEMENT_NODE) {
+                            continue;
+                        }
+                        if (node.matches && node.matches('li[id^="chat-messages-"]')) {
+                            const res = harvestMessageLi(node, removedCtx);
+                            if (res.added || res.updated) preHarvestChanged = true;
+                        } else if (node.querySelectorAll) {
+                            const nested = node.querySelectorAll('li[id^="chat-messages-"]');
+                            for (const li of nested) {
+                                const res = harvestMessageLi(li, removedCtx);
+                                if (res.added || res.updated) preHarvestChanged = true;
+                            }
+                        }
+                    }
                 }
+                if ((m.addedNodes && m.addedNodes.length > 0) || m.type === 'characterData' || m.type === 'attributes') {
+                    needsScan = true;
+                }
+            }
+            if (preHarvestChanged) {
+                updateHud();
+            }
+            if (needsScan) {
+                scheduleScan();
             }
         });
         state.observer.observe(target, {
@@ -1949,7 +2935,7 @@
             subtree: true,
             characterData: true,
             attributes: true,
-            attributeFilter: ['src', 'href']
+            attributeFilter: ['src', 'href', 'poster', 'aria-label']
         });
     }
 
@@ -1971,13 +2957,26 @@
         if (!state.capturing) {
             return;
         }
+        const nowPerf = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        const elapsed = nowPerf - state.lastScanPerfMs;
+        if (elapsed >= SCAN_THROTTLE_MS) {
+            if (state.scanTimer) {
+                clearTimeout(state.scanTimer);
+                state.scanTimer = null;
+            }
+            scanVisibleMessages();
+            return;
+        }
         if (state.scanTimer) {
             return;
         }
+        const remaining = Math.max(10, Math.ceil(SCAN_THROTTLE_MS - elapsed));
         state.scanTimer = window.setTimeout(() => {
             state.scanTimer = null;
-            scanVisibleMessages();
-        }, SCAN_THROTTLE_MS);
+            if (state.capturing) {
+                scanVisibleMessages();
+            }
+        }, remaining);
     }
 
     function startCapturing() {
@@ -2102,6 +3101,7 @@
         const title = state.channelTitle || getChannelLabel();
         const lines = [
             '# Discord DOM Capture: ' + title,
+            '- Capturer: discord-dom-capture v' + SCRIPT_VERSION,
             '- Captured: ' + formatLocal24h(now.toISOString()),
             '- Source: Discord Web DOM (zero API calls)',
             '- Messages: ' + sorted.length,
@@ -2134,11 +3134,14 @@
             }
         }
         const route = parseDiscordChannelRoute(sourceUrl);
-        const channelTitle = maybeRedact(state.channelTitle || getChannelLabel());
+        const rawChannelTitle = state.channelTitle || getChannelLabel();
+        const channelTitle = maybeRedact(rawChannelTitle);
+        const redactMd = (val) => (state.redactSecrets ? redactMarkdownPreservingAttachments(val) : String(val || ''));
         const lines = [
             JSON.stringify({
                 type: 'capture_meta',
                 schema_version: 1,
+                capturer_version: SCRIPT_VERSION,
                 captured_at: now.toISOString(),
                 source_path: sourcePath,
                 source_url: sourceUrl,
@@ -2146,6 +3149,7 @@
                 channel_id: route.channelId,
                 channel_title: channelTitle,
                 is_dm: route.isDm,
+                is_group_dm: detectIsGroupDm(route, rawChannelTitle),
                 message_count: sorted.length,
                 secret_redaction: Boolean(state.redactSecrets)
             })
@@ -2155,8 +3159,8 @@
             const attachments = (msg.attachments || []).map((att) => {
                 const rawNormUrl = String(att.url || '');
                 const rawOrigUrl = String(att.raw_url || rawNormUrl);
-                const url = isDiscordAttachmentUrl(rawNormUrl) ? rawNormUrl : maybeRedact(rawNormUrl);
-                const rawUrl = isDiscordAttachmentUrl(rawOrigUrl) ? rawOrigUrl : maybeRedact(rawOrigUrl);
+                const url = maybeRedactUrl(rawNormUrl);
+                const rawUrl = maybeRedactUrl(rawOrigUrl);
                 return {
                     type: String(att.type || 'file'),
                     url,
@@ -2178,14 +3182,14 @@
                     provider: maybeRedact(emb.provider || ''),
                     author: maybeRedact(emb.author || ''),
                     title: maybeRedact(emb.title || ''),
-                    titleUrl: isDiscordAttachmentUrl(rawTitleUrl) ? rawTitleUrl : maybeRedact(rawTitleUrl),
+                    titleUrl: maybeRedactUrl(rawTitleUrl),
                     description: maybeRedact(emb.description || ''),
                     fields: (emb.fields || []).map((f) => ({
                         name: maybeRedact(f.name || ''),
                         value: maybeRedact(f.value || '')
                     })),
-                    thumbnailUrl: isDiscordAttachmentUrl(rawThumbUrl) ? rawThumbUrl : maybeRedact(rawThumbUrl),
-                    imageUrl: isDiscordAttachmentUrl(rawImgUrl) ? rawImgUrl : maybeRedact(rawImgUrl),
+                    thumbnailUrl: maybeRedactUrl(rawThumbUrl),
+                    imageUrl: maybeRedactUrl(rawImgUrl),
                     footer: maybeRedact(emb.footer || '')
                 };
             });
@@ -2194,10 +3198,27 @@
                 const rawRxSrc = String(rx.emojiSrc || '');
                 return {
                     emojiAlt: String(rx.emojiAlt || ''),
-                    emojiSrc: isDiscordAttachmentUrl(rawRxSrc) ? rawRxSrc : maybeRedact(rawRxSrc),
+                    emojiSrc: maybeRedactUrl(rawRxSrc),
                     count: String(rx.count || '')
                 };
             });
+
+            const polls = (msg.polls || []).map((p) => ({
+                question: maybeRedact(p.question || ''),
+                options: (p.options || []).map((o) => ({
+                    label: maybeRedact(o.label || ''),
+                    votes: maybeRedact(o.votes || '')
+                }))
+            }));
+
+            const forwards = (msg.forwards || []).map((f) => ({
+                origin: maybeRedact(f.origin || ''),
+                body: redactMd(f.body || ''),
+                mediaUrls: (f.mediaUrls || []).map((u) => maybeRedactUrl(u))
+            }));
+
+            const rawReplyTarget = (msg.replyMeta && msg.replyMeta.targetId) ? String(msg.replyMeta.targetId) : '';
+            const safeReplyToId = isValidParentSnowflake(rawReplyTarget, msg.id) ? rawReplyTarget : '';
 
             lines.push(JSON.stringify({
                 type: 'message',
@@ -2210,14 +3231,16 @@
                 is_system: Boolean(msg.isSystem),
                 iso_ts: String(msg.isoTs || ''),
                 display_ts: String(msg.displayTs || ''),
-                reply_to_id: (msg.replyMeta && msg.replyMeta.targetId) ? String(msg.replyMeta.targetId) : '',
+                reply_to_id: safeReplyToId,
                 reply_line: maybeRedact(msg.replyLine || ''),
-                body: maybeRedact(msg.body || ''),
-                accessories: (msg.accessories || []).map((a) => maybeRedact(a)),
+                body: redactMd(msg.body || ''),
+                accessories: (msg.accessories || []).map((a) => redactMd(a)),
                 attachments,
                 embeds,
+                polls,
+                forwards,
                 reactions,
-                markdown_block: maybeRedact(formatSingleMessageMarkdown(msg))
+                markdown_block: redactMd(formatSingleMessageMarkdown(msg))
             }));
         }
 
@@ -2234,12 +3257,575 @@
         return Math.abs(hash) % 360;
     }
 
+    const HTML_VIEWER_SCRIPT = String.raw`
+(() => {
+    const metaEl = document.getElementById('dc-author-meta');
+    let AUTHOR_META = {};
+    try {
+        AUTHOR_META = JSON.parse((metaEl && metaEl.textContent) || '{}') || {};
+    } catch {
+        AUTHOR_META = {};
+    }
+    const searchBox = document.getElementById('searchBox');
+    const authorFilter = document.getElementById('authorFilter');
+    const layoutBtn = document.getElementById('layoutBtn');
+    const themeBtn = document.getElementById('themeBtn');
+    const metaLine = document.getElementById('metaLine');
+    const chatRoot = document.getElementById('chatRoot');
+    const tooltipEl = document.getElementById('dcTooltip');
+    const progressEl = document.getElementById('scrollProgress');
+    const defaultMeta = metaLine ? metaLine.textContent : '';
+    const channelBaseUrl = document.body.dataset.channelUrl || '';
+    const msgs = Array.from(document.querySelectorAll('.msg'));
+    const total = msgs.length;
+    const themes = [
+        { cls: '', label: 'Theme: Onyx' },
+        { cls: 'theme-ash', label: 'Theme: Ash' },
+        { cls: 'theme-light', label: 'Theme: Light' }
+    ];
+    let themeIdx = 0;
+    let searchIndex = null;
+    let filterTimer = null;
+    let compactHydrated = document.body.classList.contains('layout-compact');
+    let cozyHydrated = !compactHydrated;
+
+    function buildSearchIndex() {
+        if (searchIndex) return searchIndex;
+        const sections = [];
+        let curDivider = null;
+        let curItems = [];
+        for (const node of chatRoot.children) {
+            if (node.classList.contains('date-divider')) {
+                if (curDivider || curItems.length) {
+                    sections.push({ divider: curDivider, items: curItems });
+                }
+                curDivider = node;
+                curItems = [];
+            } else if (node.classList.contains('msg')) {
+                curItems.push({
+                    el: node,
+                    author: node.dataset.author || '',
+                    text: (node.textContent || '').toLowerCase()
+                });
+            }
+        }
+        if (curDivider || curItems.length) {
+            sections.push({ divider: curDivider, items: curItems });
+        }
+        searchIndex = sections;
+        return searchIndex;
+    }
+
+    function applyFilter() {
+        const q = (searchBox.value || '').trim().toLowerCase();
+        const who = authorFilter.value;
+        const sections = buildSearchIndex();
+        let shown = 0;
+        for (const sec of sections) {
+            let secVisible = 0;
+            for (const item of sec.items) {
+                const okAuthor = !who || item.author === who;
+                const okQuery = !q || item.text.includes(q);
+                const vis = okAuthor && okQuery;
+                item.el.classList.toggle('hidden', !vis);
+                if (vis) {
+                    shown++;
+                    secVisible++;
+                }
+            }
+            if (sec.divider) {
+                sec.divider.classList.toggle('hidden', Boolean(q || who) && secVisible === 0);
+            }
+        }
+        metaLine.textContent = (q || who)
+            ? ('Showing ' + shown + ' of ' + total + ' messages')
+            : defaultMeta;
+    }
+
+    function scheduleFilter() {
+        if (filterTimer) clearTimeout(filterTimer);
+        if (!searchBox.value.trim()) {
+            applyFilter();
+            return;
+        }
+        filterTimer = setTimeout(() => {
+            filterTimer = null;
+            applyFilter();
+        }, 160);
+    }
+
+    searchBox.addEventListener('input', scheduleFilter);
+    authorFilter.addEventListener('change', applyFilter);
+
+    function createAuthorNode(name) {
+        const meta = Object.prototype.hasOwnProperty.call(AUTHOR_META, name)
+            ? AUTHOR_META[name]
+            : { c: '', u: '', b: '', h: 210, i: (name || '?').slice(0, 1).toUpperCase() };
+        const el = document.createElement(meta.u ? 'a' : 'span');
+        el.className = 'author' + (meta.u ? ' author-link' : '') + (meta.c ? (' ' + meta.c) : '');
+        el.textContent = name;
+        if (meta.u) {
+            el.href = meta.u;
+            el.target = '_blank';
+            el.rel = 'noopener noreferrer';
+            el.setAttribute('data-tip', 'Open Discord profile');
+        }
+        return { el, meta };
+    }
+
+    function hydrateCompactNodes() {
+        if (compactHydrated) return;
+        compactHydrated = true;
+        for (const msg of msgs) {
+            if (msg.classList.contains('system-msg')) continue;
+            const gutter = msg.querySelector('.gutter');
+            const isGrouped = msg.classList.contains('grouped');
+            if (!isGrouped && gutter && !gutter.querySelector('.compact-gutter-ts')) {
+                const headTs = msg.querySelector('.msg-head .msg-ts');
+                if (headTs) {
+                    const cTs = document.createElement(headTs.tagName === 'A' ? 'a' : 'time');
+                    cTs.className = 'compact-gutter-ts' + (headTs.tagName === 'A' ? ' msg-ts-link' : '');
+                    cTs.textContent = headTs.dataset.short || headTs.textContent;
+                    const tip = headTs.getAttribute('data-tip') || headTs.textContent;
+                    if (tip) cTs.setAttribute('data-tip', tip);
+                    if (headTs.tagName === 'A') {
+                        cTs.href = headTs.href;
+                        cTs.target = '_blank';
+                        cTs.rel = 'noopener noreferrer';
+                    } else {
+                        cTs.tabIndex = 0;
+                    }
+                    gutter.appendChild(cTs);
+                }
+            } else if (isGrouped) {
+                const body = msg.querySelector('.msg-body');
+                if (body && !body.querySelector('.compact-prefix')) {
+                    const who = msg.dataset.author || 'Unknown';
+                    const { el, meta } = createAuthorNode(who);
+                    const pref = document.createElement('span');
+                    pref.className = 'compact-prefix';
+                    pref.appendChild(el);
+                    if (meta.b) {
+                        const bd = document.createElement('span');
+                        bd.className = 'bot-badge';
+                        bd.textContent = meta.b;
+                        pref.appendChild(bd);
+                    }
+                    body.insertBefore(pref, body.firstChild);
+                }
+            }
+        }
+    }
+
+    function hydrateCozyNodes() {
+        if (cozyHydrated) return;
+        cozyHydrated = true;
+        for (const msg of msgs) {
+            if (msg.classList.contains('system-msg')) continue;
+            const who = msg.dataset.author || 'Unknown';
+            const { el, meta } = createAuthorNode(who);
+            const gutter = msg.querySelector('.gutter');
+            const cTs = gutter ? gutter.querySelector('.compact-gutter-ts') : null;
+            const isGrouped = msg.classList.contains('grouped');
+            if (gutter && !gutter.querySelector('.cozy-gutter')) {
+                const cg = document.createElement('div');
+                cg.className = 'cozy-gutter';
+                if (isGrouped) {
+                    const ht = document.createElement(cTs && cTs.tagName === 'A' ? 'a' : 'span');
+                    ht.className = 'cozy-hover-ts' + (cTs && cTs.tagName === 'A' ? ' msg-ts-link' : '');
+                    ht.textContent = cTs ? cTs.textContent : '';
+                    const tip = cTs ? (cTs.getAttribute('data-tip') || '') : '';
+                    if (tip) ht.setAttribute('data-tip', tip);
+                    if (cTs && cTs.tagName === 'A') {
+                        ht.href = cTs.href;
+                        ht.target = '_blank';
+                        ht.rel = 'noopener noreferrer';
+                    } else {
+                        ht.tabIndex = 0;
+                    }
+                    cg.appendChild(ht);
+                } else {
+                    const fb = document.createElement('div');
+                    fb.className = 'avatar-fallback';
+                    fb.style.background = 'hsl(' + meta.h + ',45%,42%)';
+                    fb.textContent = meta.i;
+                    cg.appendChild(fb);
+                }
+                gutter.insertBefore(cg, gutter.firstChild);
+            }
+            const main = msg.querySelector('.msg-main');
+            if (!isGrouped && main && !main.querySelector('.msg-head')) {
+                const head = document.createElement('div');
+                head.className = 'msg-head';
+                head.appendChild(el);
+                if (meta.b) {
+                    const bd = document.createElement('span');
+                    bd.className = 'bot-badge';
+                    bd.textContent = meta.b;
+                    head.appendChild(bd);
+                }
+                if (cTs) {
+                    const ft = document.createElement(cTs.tagName === 'A' ? 'a' : 'time');
+                    ft.className = 'msg-ts' + (cTs.tagName === 'A' ? ' msg-ts-link' : '');
+                    ft.textContent = cTs.dataset.full || cTs.textContent;
+                    ft.dataset.short = cTs.textContent;
+                    if (cTs.tagName === 'A') {
+                        ft.href = cTs.href;
+                        ft.target = '_blank';
+                        ft.rel = 'noopener noreferrer';
+                        ft.setAttribute('data-tip', 'Open message in Discord');
+                    }
+                    head.appendChild(ft);
+                }
+                main.insertBefore(head, main.firstChild);
+            }
+        }
+    }
+
+    layoutBtn.addEventListener('click', () => {
+        const willBeCompact = !document.body.classList.contains('layout-compact');
+        if (willBeCompact) {
+            hydrateCompactNodes();
+        } else {
+            hydrateCozyNodes();
+        }
+        document.body.classList.toggle('layout-compact', willBeCompact);
+        layoutBtn.textContent = willBeCompact ? 'Cozy' : 'Compact';
+    });
+
+    themeBtn.addEventListener('click', () => {
+        if (themes[themeIdx].cls) {
+            document.body.classList.remove(themes[themeIdx].cls);
+        }
+        themeIdx = (themeIdx + 1) % themes.length;
+        if (themes[themeIdx].cls) {
+            document.body.classList.add(themes[themeIdx].cls);
+        }
+        themeBtn.textContent = themes[themeIdx].label;
+    });
+
+    // Subtle scroll progress indicator
+    function updateScrollProgress() {
+        if (!progressEl) return;
+        const doc = document.documentElement;
+        const maxScroll = Math.max(0, doc.scrollHeight - window.innerHeight);
+        const pct = maxScroll > 0 ? Math.min(1, Math.max(0, window.scrollY / maxScroll)) : 0;
+        progressEl.style.transform = 'scaleX(' + pct.toFixed(4) + ')';
+    }
+    window.addEventListener('scroll', updateScrollProgress, { passive: true });
+    window.addEventListener('resize', updateScrollProgress, { passive: true });
+    updateScrollProgress();
+
+    // Delegated capturing media error handler
+    function handleMediaError(el) {
+        if (!el || el.dataset.fbHandled) return;
+        el.dataset.fbHandled = '1';
+        if (el.classList.contains('avatar')) {
+            const fb = document.createElement('div');
+            fb.className = 'avatar-fallback';
+            fb.style.background = 'hsl(' + (el.dataset.hue || '210') + ',45%,42%)';
+            fb.textContent = el.dataset.init || '?';
+            el.replaceWith(fb);
+            return;
+        }
+        if (el.classList.contains('dc-emoji') || el.classList.contains('rx-emoji')) {
+            const sp = document.createElement('span');
+            sp.className = 'emoji-fb';
+            sp.textContent = el.alt || ':emoji:';
+            el.replaceWith(sp);
+            return;
+        }
+        if (el.classList.contains('reply-avatar')) {
+            el.style.display = 'none';
+            return;
+        }
+        if (el.classList.contains('inv-icon')) {
+            const fb = document.createElement('div');
+            fb.className = 'inv-icon inv-icon-fb';
+            fb.textContent = (el.alt || 'S').slice(0, 1).toUpperCase();
+            el.replaceWith(fb);
+            return;
+        }
+        if (el.classList.contains('att-img') || el.classList.contains('att-sticker') || el.classList.contains('emb-img') || el.classList.contains('emb-thumb') || el.classList.contains('att-gif') || el.classList.contains('att-video')) {
+            const art = el.closest('article.msg');
+            const msgId = art ? (art.id || '').replace(/^msg-/, '') : '';
+            const permalink = (channelBaseUrl && msgId) ? (channelBaseUrl + '/' + msgId) : '';
+            const box = document.createElement('div');
+            box.className = 'media-expired';
+            const label = document.createElement('span');
+            label.textContent = 'Media link expired on Discord CDN';
+            box.appendChild(label);
+            if (permalink) {
+                const a = document.createElement('a');
+                a.className = 'dc-link';
+                a.href = permalink;
+                a.target = '_blank';
+                a.rel = 'noopener noreferrer';
+                a.textContent = 'Open original message';
+                box.appendChild(a);
+            }
+            const wrap = el.closest('.att-img-link') || el;
+            wrap.replaceWith(box);
+        }
+    }
+
+    document.addEventListener('error', (e) => {
+        const t = e.target;
+        if (t && (t.tagName === 'IMG' || t.tagName === 'VIDEO')) {
+            handleMediaError(t);
+        }
+    }, true);
+
+    for (const img of document.querySelectorAll('img.avatar, img.att-img, img.att-sticker, img.emb-img, img.emb-thumb, img.dc-emoji, img.rx-emoji')) {
+        if (img.complete && img.naturalWidth === 0) {
+            handleMediaError(img);
+        }
+    }
+
+    // Viewport-gated GIF playback via IntersectionObserver
+    const gifVideos = document.querySelectorAll('video.att-gif');
+    const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (gifVideos.length) {
+        if ('IntersectionObserver' in window && !reduceMotion) {
+            const gifObs = new IntersectionObserver((entries) => {
+                for (const entry of entries) {
+                    const v = entry.target;
+                    if (entry.isIntersecting) {
+                        if (v.preload === 'none') v.preload = 'metadata';
+                        v.play().catch(() => {});
+                    } else if (!v.paused) {
+                        v.pause();
+                    }
+                }
+            }, { rootMargin: '240px 0px' });
+            for (const v of gifVideos) {
+                gifObs.observe(v);
+            }
+        } else {
+            for (const v of gifVideos) {
+                v.controls = true;
+            }
+        }
+    }
+
+    // WCAG 2.2 SC 1.4.13 accessible delegated tooltip engine (zero native title=)
+    let activeTipTarget = null;
+    let tipShowTimer = null;
+    let tipHideTimer = null;
+    let tipOpenSince = 0;
+    let hoverOverTip = false;
+
+    function hideTip() {
+        if (tipShowTimer) {
+            clearTimeout(tipShowTimer);
+            tipShowTimer = null;
+        }
+        if (tipHideTimer) {
+            clearTimeout(tipHideTimer);
+            tipHideTimer = null;
+        }
+        if (activeTipTarget) {
+            activeTipTarget.removeAttribute('aria-describedby');
+            activeTipTarget = null;
+        }
+        if (tooltipEl) {
+            tooltipEl.classList.remove('open', 'instant');
+        }
+    }
+
+    function openTip(target, instant) {
+        if (!tooltipEl || !target) return;
+        const text = target.getAttribute('data-tip');
+        if (!text) return;
+        if (tipHideTimer) {
+            clearTimeout(tipHideTimer);
+            tipHideTimer = null;
+        }
+        if (activeTipTarget && activeTipTarget !== target) {
+            activeTipTarget.removeAttribute('aria-describedby');
+        }
+        tooltipEl.textContent = text;
+        tooltipEl.classList.toggle('instant', Boolean(instant));
+        tooltipEl.style.left = '0px';
+        tooltipEl.style.top = '0px';
+        const rect = target.getBoundingClientRect();
+        const tipRect = tooltipEl.getBoundingClientRect();
+        let left = rect.left + (rect.width - tipRect.width) / 2;
+        let top = rect.top - tipRect.height - 8;
+        if (top < 8) {
+            top = rect.bottom + 8;
+        }
+        left = Math.max(8, Math.min(window.innerWidth - tipRect.width - 8, left));
+        top = Math.max(8, Math.min(window.innerHeight - tipRect.height - 8, top));
+        tooltipEl.style.left = Math.round(left) + 'px';
+        tooltipEl.style.top = Math.round(top) + 'px';
+        tooltipEl.classList.add('open');
+        target.setAttribute('aria-describedby', 'dcTooltip');
+        activeTipTarget = target;
+        tipOpenSince = Date.now();
+    }
+
+    if (tooltipEl) {
+        tooltipEl.addEventListener('pointerenter', () => {
+            hoverOverTip = true;
+            if (tipHideTimer) {
+                clearTimeout(tipHideTimer);
+                tipHideTimer = null;
+            }
+        });
+        tooltipEl.addEventListener('pointerleave', () => {
+            hoverOverTip = false;
+            hideTip();
+        });
+    }
+
+    document.addEventListener('pointerover', (e) => {
+        const t = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+        if (!t) return;
+        if (e.relatedTarget && t.contains(e.relatedTarget)) return;
+        if (tipShowTimer) clearTimeout(tipShowTimer);
+        if (tipHideTimer) {
+            clearTimeout(tipHideTimer);
+            tipHideTimer = null;
+        }
+        if (Date.now() - tipOpenSince < 300) {
+            openTip(t, true);
+        } else {
+            tipShowTimer = setTimeout(() => {
+                tipShowTimer = null;
+                openTip(t, false);
+            }, 260);
+        }
+    });
+
+    document.addEventListener('pointerout', (e) => {
+        const t = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+        if (!t) return;
+        if (e.relatedTarget && t.contains(e.relatedTarget)) return;
+        if (tipShowTimer) {
+            clearTimeout(tipShowTimer);
+            tipShowTimer = null;
+        }
+        if (tipHideTimer) clearTimeout(tipHideTimer);
+        tipHideTimer = setTimeout(() => {
+            tipHideTimer = null;
+            if (!hoverOverTip) hideTip();
+        }, 140);
+    });
+
+    document.addEventListener('focusin', (e) => {
+        const t = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+        if (t) openTip(t, true);
+    });
+
+    document.addEventListener('focusout', (e) => {
+        const t = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+        if (t && (!e.relatedTarget || !t.contains(e.relatedTarget))) {
+            hideTip();
+        }
+    });
+
+    function activateInteractiveTarget(target, fromKeyboard) {
+        const attSpoiler = target.closest('.att-spoiler');
+        if (attSpoiler) {
+            if (!attSpoiler.classList.contains('revealed')) {
+                attSpoiler.classList.add('revealed');
+                attSpoiler.setAttribute('aria-expanded', 'true');
+                attSpoiler.setAttribute('aria-label', 'Spoiler attachment revealed');
+                return true;
+            }
+            if (fromKeyboard && target === attSpoiler) {
+                attSpoiler.classList.remove('revealed');
+                attSpoiler.setAttribute('aria-expanded', 'false');
+                attSpoiler.setAttribute('aria-label', 'Reveal spoiler attachment');
+                return true;
+            }
+            return false;
+        }
+        const spoiler = target.closest('.dc-spoiler');
+        if (spoiler) {
+            const revealed = spoiler.classList.toggle('revealed');
+            spoiler.setAttribute('aria-pressed', revealed ? 'true' : 'false');
+            return true;
+        }
+        const filterMention = target.closest('.dc-mention-filter[data-filter-author]');
+        if (filterMention) {
+            const targetName = filterMention.dataset.filterAuthor || '';
+            if (targetName) {
+                const matchOpt = Array.from(authorFilter.options).find(
+                    (o) => o.value.toLowerCase() === targetName.toLowerCase()
+                );
+                if (matchOpt) {
+                    authorFilter.value = (authorFilter.value === matchOpt.value) ? '' : matchOpt.value;
+                    applyFilter();
+                } else {
+                    searchBox.value = (searchBox.value === targetName) ? '' : targetName;
+                    applyFilter();
+                }
+            }
+            return true;
+        }
+        const reply = target.closest('.reply-row[data-jump]');
+        if (reply) {
+            const jumpTarget = document.getElementById(reply.dataset.jump);
+            if (jumpTarget) {
+                jumpTarget.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
+                jumpTarget.classList.add('flash');
+                setTimeout(() => jumpTarget.classList.remove('flash'), 1400);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    document.addEventListener('click', (e) => {
+        if (!e.target) return;
+        const attSpoiler = e.target.closest && e.target.closest('.att-spoiler');
+        if (attSpoiler && !attSpoiler.classList.contains('revealed')) {
+            e.preventDefault();
+            activateInteractiveTarget(attSpoiler, false);
+            return;
+        }
+        activateInteractiveTarget(e.target, false);
+    });
+
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            hideTip();
+            return;
+        }
+        const el = e.target && e.target.closest && e.target.closest('.att-spoiler, .dc-spoiler, .dc-mention-filter[data-filter-author], .reply-row[data-jump]');
+        if (!el) return;
+        if (el.classList.contains('att-spoiler') && e.target !== el) return;
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            activateInteractiveTarget(el, true);
+        } else if (e.key === ' ') {
+            e.preventDefault();
+        }
+    });
+
+    document.addEventListener('keyup', (e) => {
+        if (e.key !== ' ') return;
+        const el = e.target && e.target.closest && e.target.closest('.att-spoiler, .dc-spoiler, .dc-mention-filter[data-filter-author], .reply-row[data-jump]');
+        if (!el) return;
+        if (el.classList.contains('att-spoiler') && e.target !== el) return;
+        activateInteractiveTarget(el, true);
+    });
+})();
+`;
+
     function buildHtmlArchive() {
         const sorted = getSortedMessages();
         const now = new Date();
         const rawTitle = maybeRedact(state.channelTitle || getChannelLabel());
         const cleanTitle = rawTitle.replace(/^#\s*/, '');
         const channelBaseUrl = getChannelBaseUrl();
+        const route = parseDiscordChannelRoute(channelBaseUrl || state.capturedChannelUrl || state.channelUrl || location.href);
+        const omitHashPrefix = route.isDm || /^[#@"\u201C]/.test(cleanTitle);
+        const docTitle = omitHashPrefix ? cleanTitle : ('#' + cleanTitle);
+        const headingTitle = omitHashPrefix ? cleanTitle : ('# ' + cleanTitle);
+        const exportedMsgIds = new Set(sorted.map((m) => String(m.id || '')));
         const linkCache = harvestDomLinks(true);
 
         const authorsSet = new Set();
@@ -2304,13 +3890,13 @@
                     // User or role mention: link to Discord profile if ID known, else clickable participant filter or text search
                     const uUrl = safeHttpUrl(linkCache.users[decodedName.toLowerCase()] || '');
                     if (uUrl) {
-                        return '<a class="dc-mention dc-mention-link" href="' + escapeHtml(uUrl) + '" target="_blank" rel="noopener noreferrer" title="Open Discord profile">' + cleanInner + '</a>';
+                        return '<a class="dc-mention dc-mention-link" href="' + escapeHtml(uUrl) + '" target="_blank" rel="noopener noreferrer" data-tip="Open Discord profile">' + cleanInner + '</a>';
                     }
                     const isParticipant = authorsLowerSet.has(decodedName.toLowerCase());
                     const tipLabel = isParticipant
                         ? ('Filter archive by ' + decodedName)
                         : ('Search archive for @' + decodedName);
-                    return '<span class="dc-mention dc-mention-filter" role="button" tabindex="0" data-filter-author="' + escapeHtml(decodedName) + '" title="' + escapeHtml(tipLabel) + '">' + cleanInner + '</span>';
+                    return '<span class="dc-mention dc-mention-filter" role="button" tabindex="0" data-filter-author="' + escapeHtml(decodedName) + '" data-tip="' + escapeHtml(tipLabel) + '">' + cleanInner + '</span>';
                 }
             );
         }
@@ -2375,7 +3961,7 @@
             prevAuthor = dispAuthor;
             prevEpochMs = epochMs;
 
-            // Reply bar (keyboard-focusable button when jump target is available)
+            // Reply bar: in-window jump button, off-window Discord permalink, or static deleted/unloaded context
             let replyHtml = '';
             if (msg.replyMeta) {
                 const rText = maybeRedact(msg.replyMeta.text || '');
@@ -2383,15 +3969,29 @@
                 const rAvatar = safeRAvatar
                     ? '<img class="reply-avatar" src="' + escapeHtml(safeRAvatar) + '" alt="" loading="lazy">'
                     : '';
-                const targetAttrs = msg.replyMeta.targetId
-                    ? ' data-jump="msg-' + escapeHtml(msg.replyMeta.targetId) + '" role="button" tabindex="0" aria-label="Jump to replied message"'
-                    : '';
-                replyHtml =
-                    '<div class="reply-row"' + targetAttrs + '>' +
-                        '<span class="reply-spine" aria-hidden="true"></span>' +
-                        rAvatar +
-                        '<span class="reply-text">' + escapeHtml(rText) + '</span>' +
-                    '</div>';
+                const validTargetId = isValidParentSnowflake(msg.replyMeta.targetId, msg.id) ? msg.replyMeta.targetId : '';
+                if (validTargetId && exportedMsgIds.has(validTargetId)) {
+                    replyHtml =
+                        '<div class="reply-row" data-jump="msg-' + escapeHtml(validTargetId) + '" role="button" tabindex="0" aria-label="Jump to replied message">' +
+                            '<span class="reply-spine" aria-hidden="true"></span>' +
+                            rAvatar +
+                            '<span class="reply-text">' + escapeHtml(rText) + '</span>' +
+                        '</div>';
+                } else if (validTargetId && channelBaseUrl) {
+                    replyHtml =
+                        '<a class="reply-row reply-row-ext" href="' + escapeHtml(channelBaseUrl + '/' + validTargetId) + '" target="_blank" rel="noopener noreferrer" aria-label="Open replied message in Discord" data-tip="Open replied message in Discord">' +
+                            '<span class="reply-spine" aria-hidden="true"></span>' +
+                            rAvatar +
+                            '<span class="reply-text">' + escapeHtml(rText) + '</span>' +
+                        '</a>';
+                } else {
+                    replyHtml =
+                        '<div class="reply-row reply-row-static">' +
+                            '<span class="reply-spine" aria-hidden="true"></span>' +
+                            rAvatar +
+                            '<span class="reply-text">' + escapeHtml(rText) + '</span>' +
+                        '</div>';
+                }
             }
 
             // Deduplicated author role class & profile metadata (used for lazy Compact/Cozy hydration)
@@ -2417,7 +4017,7 @@
             const msgPermalink = channelBaseUrl ? (channelBaseUrl + '/' + msg.id) : '';
             const safePermalink = escapeHtml(msgPermalink);
             const authorTagHtml = authorProfileUrl
-                ? '<a class="author author-link' + authorExtraCls + '" href="' + escapeHtml(authorProfileUrl) + '" target="_blank" rel="noopener noreferrer" title="Open Discord profile">' + safeAuthor + '</a>'
+                ? '<a class="author author-link' + authorExtraCls + '" href="' + escapeHtml(authorProfileUrl) + '" target="_blank" rel="noopener noreferrer" data-tip="Open Discord profile">' + safeAuthor + '</a>'
                 : '<span class="author' + authorExtraCls + '">' + safeAuthor + '</span>';
 
             // Single-DOM layout: emit ONLY the active layout's header/gutter nodes; lazy-hydrate alternate layout on toggle
@@ -2428,8 +4028,8 @@
 
             if (defaultCompactLayout) {
                 const compactTsEl = msgPermalink
-                    ? '<a class="compact-gutter-ts msg-ts-link" href="' + safePermalink + '" target="_blank" rel="noopener noreferrer" data-full="' + escapeHtml(fullTs) + '" title="Open message in Discord (' + escapeHtml(fullTs) + ')">' + escapeHtml(shortTs) + '</a>'
-                    : '<time class="compact-gutter-ts" data-full="' + escapeHtml(fullTs) + '" title="' + escapeHtml(fullTs) + '">' + escapeHtml(shortTs) + '</time>';
+                    ? '<a class="compact-gutter-ts msg-ts-link" href="' + safePermalink + '" target="_blank" rel="noopener noreferrer" data-full="' + escapeHtml(fullTs) + '" data-tip="Open message in Discord (' + escapeHtml(fullTs) + ')">' + escapeHtml(shortTs) + '</a>'
+                    : '<time class="compact-gutter-ts" tabindex="0" data-full="' + escapeHtml(fullTs) + '" data-tip="' + escapeHtml(fullTs) + '">' + escapeHtml(shortTs) + '</time>';
                 gutterHtml = '<div class="gutter">' + compactTsEl + '</div>';
                 const compactAuthorPrefix = '<span class="compact-prefix">' + authorTagHtml + badgeHtml + '</span>';
                 bodyBlock = contentHtml
@@ -2439,8 +4039,8 @@
                 let cozyAvatarInner = '';
                 if (isGrouped) {
                     cozyAvatarInner = msgPermalink
-                        ? '<a class="cozy-hover-ts msg-ts-link" href="' + safePermalink + '" target="_blank" rel="noopener noreferrer" title="Open message in Discord (' + escapeHtml(fullTs) + ')">' + escapeHtml(shortTs) + '</a>'
-                        : '<span class="cozy-hover-ts" title="' + escapeHtml(fullTs) + '">' + escapeHtml(shortTs) + '</span>';
+                        ? '<a class="cozy-hover-ts msg-ts-link" href="' + safePermalink + '" target="_blank" rel="noopener noreferrer" data-tip="Open message in Discord (' + escapeHtml(fullTs) + ')">' + escapeHtml(shortTs) + '</a>'
+                        : '<span class="cozy-hover-ts" tabindex="0" data-tip="' + escapeHtml(fullTs) + '">' + escapeHtml(shortTs) + '</span>';
                 } else if (safeAvatarUrl) {
                     cozyAvatarInner =
                         '<img class="avatar" src="' + escapeHtml(safeAvatarUrl) + '" alt="' + safeAuthor + '" loading="lazy" data-hue="' + hue + '" data-init="' + initial + '">';
@@ -2450,7 +4050,7 @@
                 gutterHtml = '<div class="gutter"><div class="cozy-gutter">' + cozyAvatarInner + '</div></div>';
 
                 const fullTsEl = msgPermalink
-                    ? '<a class="msg-ts msg-ts-link" href="' + safePermalink + '" target="_blank" rel="noopener noreferrer" data-short="' + escapeHtml(shortTs) + '" title="Open message in Discord">' + escapeHtml(fullTs) + '</a>'
+                    ? '<a class="msg-ts msg-ts-link" href="' + safePermalink + '" target="_blank" rel="noopener noreferrer" data-short="' + escapeHtml(shortTs) + '" data-tip="Open message in Discord">' + escapeHtml(fullTs) + '</a>'
                     : '<time class="msg-ts" data-short="' + escapeHtml(shortTs) + '">' + escapeHtml(fullTs) + '</time>';
                 cozyHeaderHtml = !isGrouped
                     ? '<div class="msg-head">' + authorTagHtml + badgeHtml + fullTsEl + '</div>'
@@ -2460,7 +4060,7 @@
                     : '<div class="msg-body compact-only-head"></div>';
             }
 
-            // Attachments
+            // Attachments (with spoiler reveal wrapper for att.is_spoiler and sticker support)
             let attHtml = '';
             if (msg.attachments && msg.attachments.length) {
                 const parts = [];
@@ -2471,47 +4071,115 @@
                     }
                     const sUrl = escapeHtml(cleanUrl);
                     const sName = escapeHtml(maybeRedact(att.name || 'attachment'));
-                    if (att.type === 'image') {
-                        parts.push(
+                    let innerPart = '';
+                    if (att.type === 'sticker') {
+                        innerPart =
+                            '<div class="att-sticker-wrap">' +
+                                '<img class="att-sticker" src="' + sUrl + '" alt="' + sName + '" loading="lazy">' +
+                            '</div>';
+                    } else if (att.type === 'image') {
+                        innerPart =
                             '<div class="att-img-wrap">' +
                                 '<a href="' + sUrl + '" target="_blank" rel="noopener noreferrer" class="att-img-link">' +
                                     '<img class="att-img" src="' + sUrl + '" alt="' + sName + '" loading="lazy">' +
                                 '</a>' +
-                            '</div>'
-                        );
+                            '</div>';
                     } else if (att.type === 'gif') {
-                        // Lazy-loaded & viewport-played via IntersectionObserver (no upfront preload="auto" storm)
-                        parts.push(
+                        innerPart =
                             '<div class="att-gif-wrap">' +
                                 '<video class="att-gif" loop muted playsinline preload="none" src="' + sUrl + '" aria-label="' + sName + '"></video>' +
-                            '</div>'
-                        );
+                            '</div>';
                     } else if (att.type === 'video') {
-                        parts.push(
+                        innerPart =
                             '<div class="att-video-wrap">' +
                                 '<video class="att-video" controls preload="metadata" src="' + sUrl + '"></video>' +
                                 '<div class="att-caption"><a class="dc-link" href="' + sUrl + '" target="_blank" rel="noopener noreferrer">' + sName + '</a></div>' +
-                            '</div>'
-                        );
+                            '</div>';
                     } else if (att.type === 'audio') {
-                        parts.push(
+                        innerPart =
                             '<div class="att-file">' +
                                 '<audio controls preload="metadata" src="' + sUrl + '"></audio>' +
                                 '<a class="dc-link" href="' + sUrl + '" target="_blank" rel="noopener noreferrer">' + sName + '</a>' +
-                            '</div>'
-                        );
+                            '</div>';
                     } else {
-                        parts.push(
+                        innerPart =
                             '<div class="att-file">' +
                                 '<span class="file-icon" aria-hidden="true">&#128196;</span>' +
                                 '<a class="dc-link" href="' + sUrl + '" target="_blank" rel="noopener noreferrer">' + sName + '</a>' +
+                            '</div>';
+                    }
+                    if (att.is_spoiler) {
+                        parts.push(
+                            '<div class="att-spoiler" role="button" tabindex="0" aria-expanded="false" aria-label="Reveal spoiler attachment">' +
+                                '<span class="att-spoiler-label" aria-hidden="true">SPOILER</span>' +
+                                '<div class="att-spoiler-inner">' + innerPart + '</div>' +
                             '</div>'
                         );
+                    } else {
+                        parts.push(innerPart);
                     }
                 }
                 if (parts.length) {
                     attHtml = '<div class="att-list">' + parts.join('') + '</div>';
                 }
+            }
+
+            // Canvas/no-URL stickers, polls, forwards, and unhydrated voice messages
+            let accCardsHtml = '';
+            const cardParts = [];
+            if (msg.stickers && msg.stickers.length) {
+                for (const st of msg.stickers) {
+                    if (!st.url) {
+                        cardParts.push('<div class="dc-card"><span class="dc-card-tag">Sticker</span> ' + escapeHtml(maybeRedact(st.name || 'Sticker')) + '</div>');
+                    }
+                }
+            }
+            if (msg.forwards && msg.forwards.length) {
+                for (const fwd of msg.forwards) {
+                    const fOrig = fwd.origin ? (' &middot; ' + escapeHtml(maybeRedact(fwd.origin))) : '';
+                    const fBody = state.redactSecrets ? redactMarkdownPreservingAttachments(fwd.body || '') : String(fwd.body || '');
+                    const fMediaParts = [];
+                    if (Array.isArray(fwd.mediaUrls)) {
+                        for (const mUrl of fwd.mediaUrls) {
+                            const safeM = safeHttpUrl(maybeRedactUrl(mUrl));
+                            if (safeM) {
+                                fMediaParts.push('<div class="dc-card-media"><a class="dc-link" href="' + escapeHtml(safeM) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(safeM) + '</a></div>');
+                            }
+                        }
+                    }
+                    cardParts.push(
+                        '<div class="dc-card dc-forward">' +
+                            '<div class="dc-card-tag">Forwarded' + fOrig + '</div>' +
+                            (fBody ? '<div class="dc-card-body">' + linkifyEscapedText(escapeHtml(fBody)).replace(/\n/g, '<br>') + '</div>' : '') +
+                            fMediaParts.join('') +
+                        '</div>'
+                    );
+                }
+            }
+            if (msg.polls && msg.polls.length) {
+                for (const poll of msg.polls) {
+                    const pQ = escapeHtml(maybeRedact(poll.question || 'Poll'));
+                    const pOpts = (poll.options || []).map((opt) =>
+                        '<li>' + escapeHtml(maybeRedact(opt.label || '')) + (opt.votes ? ' <span class="dc-poll-votes">(' + escapeHtml(maybeRedact(opt.votes)) + ')</span>' : '') + '</li>'
+                    ).join('');
+                    cardParts.push(
+                        '<div class="dc-card dc-poll">' +
+                            '<div class="dc-card-tag">Poll</div>' +
+                            '<div class="dc-poll-q">' + pQ + '</div>' +
+                            (pOpts ? '<ul class="dc-poll-opts">' + pOpts + '</ul>' : '') +
+                        '</div>'
+                    );
+                }
+            }
+            if (msg.voiceMessages && msg.voiceMessages.length) {
+                for (const vm of msg.voiceMessages) {
+                    if (!vm.url) {
+                        cardParts.push('<div class="dc-card"><span class="dc-card-tag">Voice Message</span> ' + escapeHtml(vm.duration || '') + '</div>');
+                    }
+                }
+            }
+            if (cardParts.length) {
+                accCardsHtml = '<div class="acc-cards">' + cardParts.join('') + '</div>';
             }
 
             // Embeds (all fields redacted prior to escaping; border color allowlist-sanitized; includes structured embed fields)
@@ -2620,7 +4288,7 @@
             let rxHtml = '';
             if (msg.reactions && msg.reactions.length) {
                 const rParts = msg.reactions.map((rx) => {
-                    const rxSrc = ensureAnimatedEmojiUrl(rx.emojiSrc);
+                    const rxSrc = ensureAnimatedEmojiUrl(maybeRedactUrl(rx.emojiSrc));
                     const icon = rxSrc
                         ? '<img class="rx-emoji" src="' + escapeHtml(rxSrc) + '" alt="' + escapeHtml(rx.emojiAlt) + '" loading="lazy">'
                         : '<span>' + escapeHtml(rx.emojiAlt) + '</span>';
@@ -2638,6 +4306,7 @@
                             cozyHeaderHtml +
                             bodyBlock +
                             attHtml +
+                            accCardsHtml +
                             embedHtml +
                             inviteHtml +
                             rxHtml +
@@ -2658,6 +4327,7 @@
         const roleCssBlock = roleCssLines.join('\n');
 
         const safeAuthorMetaJson = JSON.stringify(authorMeta)
+            .replace(/&/g, '\\u0026')
             .replace(/</g, '\\u003c')
             .replace(/>/g, '\\u003e')
             .replace(/\u2028/g, '\\u2028')
@@ -2674,26 +4344,68 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>#${escapeHtml(cleanTitle)} — Discord Archive</title>
+<meta name="generator" content="discord-dom-capture/${SCRIPT_VERSION}">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; img-src https: data:; media-src https:; style-src 'unsafe-inline'; script-src 'sha256-${HTML_VIEWER_SCRIPT_SHA256}';">
+<title>${escapeHtml(docTitle)} - Discord Archive</title>
 <style>
 :root {
-    --bg: #070709;
-    --bg-header: #0d0e11;
-    --bg-hover: rgba(255, 255, 255, 0.035);
-    --bg-card: #121318;
-    --bg-code: #0f1014;
-    --border: #23252c;
-    --rx-bg: #171921;
-    --rx-border: #2a2d38;
-    --text: #eef0f4;
-    --text-strong: #ffffff;
-    --muted: #8b919d;
-    --link: #00a8fc;
-    --sys-icon: #2dc770;
+    --bg: #0c0d12;
+    --bg-header: #12141b;
+    --bg-hover: rgba(255, 255, 255, 0.04);
+    --bg-card: #161822;
+    --bg-code: #101218;
+    --border: #282b36;
+    --rx-bg: #1b1e29;
+    --rx-border: #2e3242;
+    --text: #eceff4;
+    --text-strong: #f7f9fc;
+    --muted: #98a0b0;
+    --link: #4ab3f4;
+    --sys-icon: #35c475;
     --mention-bg: rgba(88, 101, 242, 0.30);
     --mention-fg: #c9cdfb;
-    --accent: #5865f2;
+    --accent: #6370f7;
     --highlight: rgba(240, 178, 50, 0.16);
+}
+@supports (color: oklch(0.5 0 0)) {
+    :root {
+        --bg: oklch(0.155 0.012 265);
+        --bg-header: oklch(0.185 0.014 265);
+        --bg-hover: oklch(0.95 0.01 265 / 0.04);
+        --bg-card: oklch(0.205 0.016 265);
+        --bg-code: oklch(0.175 0.014 265);
+        --border: oklch(0.29 0.018 265);
+        --rx-bg: oklch(0.23 0.018 265);
+        --rx-border: oklch(0.32 0.02 265);
+        --text: oklch(0.935 0.008 260);
+        --text-strong: oklch(0.975 0.005 260);
+        --muted: oklch(0.70 0.018 260);
+        --link: oklch(0.74 0.14 235);
+        --sys-icon: oklch(0.72 0.15 152);
+        --accent: oklch(0.62 0.17 268);
+    }
+    body.theme-ash {
+        --bg: oklch(0.31 0.008 260);
+        --bg-header: oklch(0.28 0.008 260);
+        --bg-hover: oklch(0.95 0.005 260 / 0.045);
+        --bg-card: oklch(0.275 0.008 260);
+        --bg-code: oklch(0.23 0.008 260);
+        --border: oklch(0.38 0.01 260);
+        --text: oklch(0.90 0.008 260);
+        --text-strong: oklch(0.96 0.005 260);
+        --muted: oklch(0.72 0.012 260);
+    }
+    body.theme-light {
+        --bg: oklch(0.99 0.002 260);
+        --bg-header: oklch(0.955 0.004 260);
+        --bg-card: oklch(0.955 0.004 260);
+        --bg-code: oklch(0.935 0.005 260);
+        --border: oklch(0.88 0.008 260);
+        --text: oklch(0.25 0.01 260);
+        --text-strong: oklch(0.14 0.01 260);
+        --muted: oklch(0.45 0.012 260);
+    }
 }
 body.theme-ash {
     --bg: #313338;
@@ -2845,6 +4557,7 @@ html, body {
 }
 .msg {
     padding: 2px 16px;
+    scroll-margin-top: 72px;
     transition: background-color 120ms ease;
 }
 /* Defer layout/paint for below-the-fold messages (leave initial ~30 above-the-fold messages eager) */
@@ -2986,6 +4699,7 @@ body.layout-compact .msg-head {
 }
 body.layout-compact .msg-body {
     display: inline;
+    max-width: none;
 }
 body.layout-compact .compact-gutter-ts {
     display: inline-block;
@@ -3020,6 +4734,13 @@ body.layout-compact .reply-row {
     cursor: pointer;
     overflow: hidden;
     border-radius: 4px;
+    text-decoration: none;
+}
+.reply-row.reply-row-static {
+    cursor: default;
+}
+.reply-row.reply-row-static:hover .reply-text {
+    color: var(--muted);
 }
 .reply-spine {
     width: 28px;
@@ -3045,8 +4766,132 @@ body.layout-compact .reply-row {
     color: var(--text);
 }
 .msg-body {
+    width: 100%;
+    max-width: min(66ch, 100%);
+    line-height: 1.55;
     word-wrap: break-word;
     overflow-wrap: anywhere;
+}
+.scroll-progress {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 2px;
+    background: var(--accent);
+    transform-origin: 0 50%;
+    transform: scaleX(0);
+    z-index: 40;
+    pointer-events: none;
+}
+.att-sticker-wrap {
+    display: inline-block;
+}
+.att-sticker {
+    max-width: 160px;
+    max-height: 160px;
+    display: block;
+    border-radius: 6px;
+}
+.att-spoiler {
+    position: relative;
+    display: inline-block;
+    max-width: 100%;
+    border-radius: 8px;
+    overflow: hidden;
+    cursor: pointer;
+}
+.att-spoiler-inner {
+    filter: blur(22px);
+    transition: filter 150ms ease-out;
+    pointer-events: none;
+}
+.att-spoiler.revealed .att-spoiler-inner {
+    filter: none;
+    pointer-events: auto;
+}
+.att-spoiler-label {
+    position: absolute;
+    inset: 50% auto auto 50%;
+    transform: translate(-50%, -50%);
+    z-index: 2;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(12, 13, 18, 0.85);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    pointer-events: none;
+}
+.att-spoiler.revealed {
+    cursor: default;
+}
+.att-spoiler.revealed .att-spoiler-label {
+    display: none;
+}
+.acc-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 6px;
+}
+.dc-card {
+    max-width: min(520px, 100%);
+    padding: 8px 12px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: 6px;
+    font-size: 13px;
+}
+.dc-card-tag {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    margin-bottom: 2px;
+}
+.dc-poll-q {
+    font-weight: 600;
+    color: var(--text-strong);
+    margin-bottom: 4px;
+}
+.dc-poll-opts {
+    margin: 0;
+    padding-left: 18px;
+}
+.dc-poll-votes {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+.dc-tooltip {
+    position: fixed;
+    z-index: 100;
+    max-width: 280px;
+    padding: 5px 9px;
+    border-radius: 6px;
+    background: #14161e;
+    color: #f3f5f8;
+    border: 1px solid var(--border);
+    font-size: 12px;
+    line-height: 1.35;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: scale(0.97);
+    transition: opacity 120ms ease-out, transform 120ms ease-out;
+}
+.dc-tooltip.open {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: scale(1);
+}
+.dc-tooltip.instant {
+    transition: none;
 }
 .dc-block {
     margin: 0;
@@ -3507,9 +5352,10 @@ body.layout-compact .sys-icon {
     }
 }
 @media (prefers-reduced-motion: reduce) {
-    .msg { transition: none; }
+    .msg, .att-spoiler-inner, .dc-tooltip { transition: none; }
 }
 @media print {
+    .scroll-progress, .dc-tooltip { display: none !important; }
     :root, body, body.theme-ash, body.theme-light {
         --bg: #ffffff;
         --bg-header: #ffffff;
@@ -3569,6 +5415,27 @@ body.layout-compact .sys-icon {
         font-weight: 600;
         font-size: 0.85em;
     }
+    .att-spoiler-inner {
+        filter: none !important;
+        pointer-events: auto !important;
+    }
+    .att-spoiler {
+        border: 1px dashed #666666 !important;
+        padding: 4pt;
+    }
+    .att-spoiler-label {
+        position: static;
+        transform: none;
+        display: inline-block;
+        background: transparent;
+        color: #111111;
+        padding: 0 0 2pt;
+    }
+    .dc-card {
+        background: #ffffff !important;
+        border: 1px solid #444444 !important;
+        border-left: 3pt solid #222222 !important;
+    }
     .dc-embed, .code-wrap, .dc-invite, .att-file, .rx-pill {
         background: #ffffff !important;
         border: 1px solid #444444 !important;
@@ -3588,10 +5455,11 @@ body.layout-compact .sys-icon {
 </style>
 </head>
 <body class="${initialBodyClass}" data-channel-url="${escapeHtml(channelBaseUrl)}">
+<div class="scroll-progress" id="scrollProgress" aria-hidden="true"></div>
 <a href="#chatRoot" class="skip-link">Skip to messages</a>
 <header class="topbar">
     <div class="channel-meta">
-        <h1 class="channel-title">${channelBaseUrl ? '<a class="channel-title-link" href="' + escapeHtml(channelBaseUrl) + '" target="_blank" rel="noopener noreferrer"># ' + escapeHtml(cleanTitle) + '</a>' : '# ' + escapeHtml(cleanTitle)}</h1>
+        <h1 class="channel-title">${channelBaseUrl ? '<a class="channel-title-link" href="' + escapeHtml(channelBaseUrl) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(headingTitle) + '</a>' : escapeHtml(headingTitle)}</h1>
         <div class="channel-sub" id="metaLine" aria-live="polite">${sorted.length} messages &middot; ${escapeHtml(rangeLabel)} &middot; Captured ${escapeHtml(formatLocal24h(now.toISOString()))}</div>
     </div>
     <div class="controls">
@@ -3604,393 +5472,9 @@ body.layout-compact .sys-icon {
 <main class="chat" id="chatRoot" tabindex="-1">
 ${rows.join('\n')}
 </main>
-<script>
-(() => {
-    const AUTHOR_META = ${safeAuthorMetaJson};
-    const searchBox = document.getElementById('searchBox');
-    const authorFilter = document.getElementById('authorFilter');
-    const layoutBtn = document.getElementById('layoutBtn');
-    const themeBtn = document.getElementById('themeBtn');
-    const metaLine = document.getElementById('metaLine');
-    const chatRoot = document.getElementById('chatRoot');
-    const defaultMeta = metaLine.textContent;
-    const channelBaseUrl = document.body.dataset.channelUrl || '';
-    const msgs = Array.from(document.querySelectorAll('.msg'));
-    const total = msgs.length;
-    const themes = [
-        { cls: '', label: 'Theme: Onyx' },
-        { cls: 'theme-ash', label: 'Theme: Ash' },
-        { cls: 'theme-light', label: 'Theme: Light' }
-    ];
-    let themeIdx = 0;
-    let searchIndex = null;
-    let filterTimer = null;
-    let compactHydrated = document.body.classList.contains('layout-compact');
-    let cozyHydrated = !compactHydrated;
-
-    function buildSearchIndex() {
-        if (searchIndex) return searchIndex;
-        const sections = [];
-        let curDivider = null;
-        let curItems = [];
-        for (const node of chatRoot.children) {
-            if (node.classList.contains('date-divider')) {
-                if (curDivider || curItems.length) {
-                    sections.push({ divider: curDivider, items: curItems });
-                }
-                curDivider = node;
-                curItems = [];
-            } else if (node.classList.contains('msg')) {
-                curItems.push({
-                    el: node,
-                    author: node.dataset.author || '',
-                    text: (node.textContent || '').toLowerCase()
-                });
-            }
-        }
-        if (curDivider || curItems.length) {
-            sections.push({ divider: curDivider, items: curItems });
-        }
-        searchIndex = sections;
-        return searchIndex;
-    }
-
-    function applyFilter() {
-        const q = (searchBox.value || '').trim().toLowerCase();
-        const who = authorFilter.value;
-        const sections = buildSearchIndex();
-        let shown = 0;
-        for (const sec of sections) {
-            let secVisible = 0;
-            for (const item of sec.items) {
-                const okAuthor = !who || item.author === who;
-                const okQuery = !q || item.text.includes(q);
-                const vis = okAuthor && okQuery;
-                item.el.classList.toggle('hidden', !vis);
-                if (vis) {
-                    shown++;
-                    secVisible++;
-                }
-            }
-            if (sec.divider) {
-                sec.divider.classList.toggle('hidden', Boolean(q || who) && secVisible === 0);
-            }
-        }
-        metaLine.textContent = (q || who)
-            ? ('Showing ' + shown + ' of ' + total + ' messages')
-            : defaultMeta;
-    }
-
-    function scheduleFilter() {
-        if (filterTimer) clearTimeout(filterTimer);
-        if (!searchBox.value.trim()) {
-            applyFilter();
-            return;
-        }
-        filterTimer = setTimeout(() => {
-            filterTimer = null;
-            applyFilter();
-        }, 160);
-    }
-
-    searchBox.addEventListener('input', scheduleFilter);
-    authorFilter.addEventListener('change', applyFilter);
-
-    function createAuthorNode(name) {
-        const meta = AUTHOR_META[name] || { c: '', u: '', b: '', h: 210, i: (name || '?').slice(0, 1).toUpperCase() };
-        const el = document.createElement(meta.u ? 'a' : 'span');
-        el.className = 'author' + (meta.u ? ' author-link' : '') + (meta.c ? (' ' + meta.c) : '');
-        el.textContent = name;
-        if (meta.u) {
-            el.href = meta.u;
-            el.target = '_blank';
-            el.rel = 'noopener noreferrer';
-            el.title = 'Open Discord profile';
-        }
-        return { el, meta };
-    }
-
-    function hydrateCompactNodes() {
-        if (compactHydrated) return;
-        compactHydrated = true;
-        for (const msg of msgs) {
-            if (msg.classList.contains('system-msg')) continue;
-            const gutter = msg.querySelector('.gutter');
-            const isGrouped = msg.classList.contains('grouped');
-            if (!isGrouped && gutter && !gutter.querySelector('.compact-gutter-ts')) {
-                const headTs = msg.querySelector('.msg-head .msg-ts');
-                if (headTs) {
-                    const cTs = document.createElement(headTs.tagName === 'A' ? 'a' : 'time');
-                    cTs.className = 'compact-gutter-ts' + (headTs.tagName === 'A' ? ' msg-ts-link' : '');
-                    cTs.textContent = headTs.dataset.short || headTs.textContent;
-                    cTs.title = headTs.title || headTs.textContent;
-                    if (headTs.tagName === 'A') {
-                        cTs.href = headTs.href;
-                        cTs.target = '_blank';
-                        cTs.rel = 'noopener noreferrer';
-                    }
-                    gutter.appendChild(cTs);
-                }
-            } else if (isGrouped) {
-                const body = msg.querySelector('.msg-body');
-                if (body && !body.querySelector('.compact-prefix')) {
-                    const who = msg.dataset.author || 'Unknown';
-                    const { el, meta } = createAuthorNode(who);
-                    const pref = document.createElement('span');
-                    pref.className = 'compact-prefix';
-                    pref.appendChild(el);
-                    if (meta.b) {
-                        const bd = document.createElement('span');
-                        bd.className = 'bot-badge';
-                        bd.textContent = meta.b;
-                        pref.appendChild(bd);
-                    }
-                    body.insertBefore(pref, body.firstChild);
-                }
-            }
-        }
-    }
-
-    function hydrateCozyNodes() {
-        if (cozyHydrated) return;
-        cozyHydrated = true;
-        for (const msg of msgs) {
-            if (msg.classList.contains('system-msg')) continue;
-            const who = msg.dataset.author || 'Unknown';
-            const { el, meta } = createAuthorNode(who);
-            const gutter = msg.querySelector('.gutter');
-            const cTs = gutter ? gutter.querySelector('.compact-gutter-ts') : null;
-            const isGrouped = msg.classList.contains('grouped');
-            if (gutter && !gutter.querySelector('.cozy-gutter')) {
-                const cg = document.createElement('div');
-                cg.className = 'cozy-gutter';
-                if (isGrouped) {
-                    const ht = document.createElement(cTs && cTs.tagName === 'A' ? 'a' : 'span');
-                    ht.className = 'cozy-hover-ts' + (cTs && cTs.tagName === 'A' ? ' msg-ts-link' : '');
-                    ht.textContent = cTs ? cTs.textContent : '';
-                    ht.title = cTs ? cTs.title : '';
-                    if (cTs && cTs.tagName === 'A') {
-                        ht.href = cTs.href;
-                        ht.target = '_blank';
-                        ht.rel = 'noopener noreferrer';
-                    }
-                    cg.appendChild(ht);
-                } else {
-                    const fb = document.createElement('div');
-                    fb.className = 'avatar-fallback';
-                    fb.style.background = 'hsl(' + meta.h + ',45%,42%)';
-                    fb.textContent = meta.i;
-                    cg.appendChild(fb);
-                }
-                gutter.insertBefore(cg, gutter.firstChild);
-            }
-            const main = msg.querySelector('.msg-main');
-            if (!isGrouped && main && !main.querySelector('.msg-head')) {
-                const head = document.createElement('div');
-                head.className = 'msg-head';
-                head.appendChild(el);
-                if (meta.b) {
-                    const bd = document.createElement('span');
-                    bd.className = 'bot-badge';
-                    bd.textContent = meta.b;
-                    head.appendChild(bd);
-                }
-                if (cTs) {
-                    const ft = document.createElement(cTs.tagName === 'A' ? 'a' : 'time');
-                    ft.className = 'msg-ts' + (cTs.tagName === 'A' ? ' msg-ts-link' : '');
-                    ft.textContent = cTs.dataset.full || cTs.textContent;
-                    ft.dataset.short = cTs.textContent;
-                    if (cTs.tagName === 'A') {
-                        ft.href = cTs.href;
-                        ft.target = '_blank';
-                        ft.rel = 'noopener noreferrer';
-                        ft.title = 'Open message in Discord';
-                    }
-                    head.appendChild(ft);
-                }
-                main.insertBefore(head, main.firstChild);
-            }
-        }
-    }
-
-    layoutBtn.addEventListener('click', () => {
-        const willBeCompact = !document.body.classList.contains('layout-compact');
-        if (willBeCompact) {
-            hydrateCompactNodes();
-        } else {
-            hydrateCozyNodes();
-        }
-        document.body.classList.toggle('layout-compact', willBeCompact);
-        layoutBtn.textContent = willBeCompact ? 'Cozy' : 'Compact';
-    });
-
-    themeBtn.addEventListener('click', () => {
-        if (themes[themeIdx].cls) {
-            document.body.classList.remove(themes[themeIdx].cls);
-        }
-        themeIdx = (themeIdx + 1) % themes.length;
-        if (themes[themeIdx].cls) {
-            document.body.classList.add(themes[themeIdx].cls);
-        }
-        themeBtn.textContent = themes[themeIdx].label;
-    });
-
-    // Delegated capturing media error handler (replaces 8,000+ inline onerror attributes & handles expired Discord CDN URLs)
-    function handleMediaError(el) {
-        if (!el || el.dataset.fbHandled) return;
-        el.dataset.fbHandled = '1';
-        if (el.classList.contains('avatar')) {
-            const fb = document.createElement('div');
-            fb.className = 'avatar-fallback';
-            fb.style.background = 'hsl(' + (el.dataset.hue || '210') + ',45%,42%)';
-            fb.textContent = el.dataset.init || '?';
-            el.replaceWith(fb);
-            return;
-        }
-        if (el.classList.contains('dc-emoji') || el.classList.contains('rx-emoji')) {
-            const sp = document.createElement('span');
-            sp.className = 'emoji-fb';
-            sp.textContent = el.alt || ':emoji:';
-            el.replaceWith(sp);
-            return;
-        }
-        if (el.classList.contains('reply-avatar')) {
-            el.style.display = 'none';
-            return;
-        }
-        if (el.classList.contains('inv-icon')) {
-            const fb = document.createElement('div');
-            fb.className = 'inv-icon inv-icon-fb';
-            fb.textContent = (el.alt || 'S').slice(0, 1).toUpperCase();
-            el.replaceWith(fb);
-            return;
-        }
-        if (el.classList.contains('att-img') || el.classList.contains('emb-img') || el.classList.contains('emb-thumb') || el.classList.contains('att-gif') || el.classList.contains('att-video')) {
-            const art = el.closest('article.msg');
-            const msgId = art ? (art.id || '').replace(/^msg-/, '') : '';
-            const permalink = (channelBaseUrl && msgId) ? (channelBaseUrl + '/' + msgId) : '';
-            const box = document.createElement('div');
-            box.className = 'media-expired';
-            const label = document.createElement('span');
-            label.textContent = 'Media link expired on Discord CDN';
-            box.appendChild(label);
-            if (permalink) {
-                const a = document.createElement('a');
-                a.className = 'dc-link';
-                a.href = permalink;
-                a.target = '_blank';
-                a.rel = 'noopener noreferrer';
-                a.textContent = 'Open original message';
-                box.appendChild(a);
-            }
-            const wrap = el.closest('.att-img-link') || el;
-            wrap.replaceWith(box);
-        }
-    }
-
-    document.addEventListener('error', (e) => {
-        const t = e.target;
-        if (t && (t.tagName === 'IMG' || t.tagName === 'VIDEO')) {
-            handleMediaError(t);
-        }
-    }, true);
-
-    for (const img of document.querySelectorAll('img.avatar, img.att-img, img.emb-img, img.emb-thumb, img.dc-emoji, img.rx-emoji')) {
-        if (img.complete && img.naturalWidth === 0) {
-            handleMediaError(img);
-        }
-    }
-
-    // Viewport-gated GIF playback via IntersectionObserver (eliminates simultaneous 160+ preload="auto" decode storm)
-    const gifVideos = document.querySelectorAll('video.att-gif');
-    const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (gifVideos.length) {
-        if ('IntersectionObserver' in window && !reduceMotion) {
-            const gifObs = new IntersectionObserver((entries) => {
-                for (const entry of entries) {
-                    const v = entry.target;
-                    if (entry.isIntersecting) {
-                        if (v.preload === 'none') v.preload = 'metadata';
-                        v.play().catch(() => {});
-                    } else if (!v.paused) {
-                        v.pause();
-                    }
-                }
-            }, { rootMargin: '240px 0px' });
-            for (const v of gifVideos) {
-                gifObs.observe(v);
-            }
-        } else {
-            for (const v of gifVideos) {
-                v.controls = true;
-            }
-        }
-    }
-
-    function activateInteractiveTarget(target) {
-        const spoiler = target.closest('.dc-spoiler');
-        if (spoiler) {
-            const revealed = spoiler.classList.toggle('revealed');
-            spoiler.setAttribute('aria-pressed', revealed ? 'true' : 'false');
-            return true;
-        }
-        const filterMention = target.closest('.dc-mention-filter[data-filter-author]');
-        if (filterMention) {
-            const targetName = filterMention.dataset.filterAuthor || '';
-            if (targetName) {
-                const matchOpt = Array.from(authorFilter.options).find(
-                    (o) => o.value.toLowerCase() === targetName.toLowerCase()
-                );
-                if (matchOpt) {
-                    authorFilter.value = (authorFilter.value === matchOpt.value) ? '' : matchOpt.value;
-                    applyFilter();
-                } else {
-                    searchBox.value = (searchBox.value === targetName) ? '' : targetName;
-                    applyFilter();
-                }
-            }
-            return true;
-        }
-        const reply = target.closest('.reply-row[data-jump]');
-        if (reply) {
-            const jumpTarget = document.getElementById(reply.dataset.jump);
-            if (jumpTarget) {
-                jumpTarget.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
-                jumpTarget.classList.add('flash');
-                setTimeout(() => jumpTarget.classList.remove('flash'), 1400);
-            }
-            return true;
-        }
-        return false;
-    }
-
-    document.addEventListener('click', (e) => {
-        if (e.target) {
-            activateInteractiveTarget(e.target);
-        }
-    });
-
-    // Keyboard activation for custom role="button" elements: Enter on keydown, Space prevented on keydown & activated on keyup
-    document.addEventListener('keydown', (e) => {
-        const el = e.target && e.target.closest && e.target.closest('.dc-spoiler, .dc-mention-filter[data-filter-author], .reply-row[data-jump]');
-        if (!el) return;
-        if (e.key === 'Enter') {
-            e.preventDefault();
-            activateInteractiveTarget(el);
-        } else if (e.key === ' ') {
-            e.preventDefault();
-        }
-    });
-
-    document.addEventListener('keyup', (e) => {
-        if (e.key !== ' ') return;
-        const el = e.target && e.target.closest && e.target.closest('.dc-spoiler, .dc-mention-filter[data-filter-author], .reply-row[data-jump]');
-        if (el) {
-            activateInteractiveTarget(el);
-        }
-    });
-})();
-</script>
+<div class="dc-tooltip" id="dcTooltip" role="tooltip"></div>
+<script id="dc-author-meta" type="application/json">${safeAuthorMetaJson}</script>
+<script>${HTML_VIEWER_SCRIPT}</script>
 </body>
 </html>`;
     }
@@ -4111,6 +5595,23 @@ ${rows.join('\n')}
         }
     }
 
+    function triggerDropBrowserDownloads(archiveBase) {
+        const jsonl = buildJsonlTranscript();
+        triggerDownload(jsonl, archiveBase + '.jsonl', 'application/x-ndjson;charset=utf-8');
+        const formats = ['JSONL'];
+        if (state.includeMdOnDrop) {
+            const md = buildMarkdownTranscript();
+            triggerDownload(md, archiveBase + '.md', 'text/markdown;charset=utf-8');
+            formats.push('MD');
+        }
+        if (state.includeHtmlOnDrop) {
+            const html = buildHtmlArchive();
+            triggerDownload(html, archiveBase + '.html', 'text/html;charset=utf-8');
+            formats.push('HTML');
+        }
+        return formats;
+    }
+
     async function dropToFolder() {
         if (state.dropping) {
             showToast('Drop already in progress...', false);
@@ -4130,19 +5631,7 @@ ${rows.join('\n')}
         const archiveBase = stamp + '_' + slug;
 
         if (typeof window.showDirectoryPicker !== 'function') {
-            const jsonl = buildJsonlTranscript();
-            triggerDownload(jsonl, archiveBase + '.jsonl', 'application/x-ndjson;charset=utf-8');
-            const formats = ['JSONL'];
-            if (state.includeMdOnDrop) {
-                const md = buildMarkdownTranscript();
-                triggerDownload(md, archiveBase + '.md', 'text/markdown;charset=utf-8');
-                formats.push('MD');
-            }
-            if (state.includeHtmlOnDrop) {
-                const html = buildHtmlArchive();
-                triggerDownload(html, archiveBase + '.html', 'text/html;charset=utf-8');
-                formats.push('HTML');
-            }
+            const formats = triggerDropBrowserDownloads(archiveBase);
             finalizeDropSnapshotAndReset();
             updateHud();
             showToast(
@@ -4155,7 +5644,7 @@ ${rows.join('\n')}
         state.dropping = true;
         updateHud();
         let wrotePrimary = false;
-        let currentStage = 'LATEST_DISCORD.md';
+        let currentStage = archiveBase + '.jsonl';
 
         try {
             let dirHandle = state.dropDirHandle;
@@ -4175,12 +5664,16 @@ ${rows.join('\n')}
                 perm = await dirHandle.requestPermission({ mode: 'readwrite' });
             }
             if (perm !== 'granted') {
-                showToast('Folder write permission denied. Click Drop to retry or pick another folder.', true);
+                const formats = triggerDropBrowserDownloads(archiveBase);
+                finalizeDropSnapshotAndReset();
+                updateHud();
+                showToast(
+                    'Folder write permission denied; downloaded ' + count + ' msgs (' + formats.join(' + ') + ') instead.' +
+                    (state.autoResetAfterDrop ? ' Buffer cleared.' : ''),
+                    true
+                );
                 return;
             }
-
-            const md = buildMarkdownTranscript();
-            await writeTextToDir(dirHandle, 'LATEST_DISCORD.md', md);
 
             currentStage = archiveBase + '.jsonl';
             const jsonl = buildJsonlTranscript();
@@ -4190,6 +5683,7 @@ ${rows.join('\n')}
             const formats = ['JSONL'];
             if (state.includeMdOnDrop) {
                 currentStage = archiveBase + '.md';
+                const md = buildMarkdownTranscript();
                 await writeTextToDir(dirHandle, archiveBase + '.md', md);
                 formats.push('MD');
             }
@@ -4207,15 +5701,29 @@ ${rows.join('\n')}
                 (state.autoResetAfterDrop ? ' Buffer cleared.' : '')
             );
         } catch (err) {
-            if (err && err.name === 'NotFoundError') {
+            if (err && (err.name === 'NotFoundError' || err.name === 'InvalidStateError' || err.name === 'TypeError')) {
                 await clearSavedDropDirHandle();
-                showToast('Saved drop folder no longer exists. Click Drop again to pick a new one.', true);
-            } else if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) {
                 showToast(
-                    (wrotePrimary ? 'JSONL saved, but ' + currentStage + ' write permission was revoked. ' : 'Folder access was revoked or blocked by the browser. ') +
-                    'Re-pick Drop Folder in the menu or use Download .jsonl/.md/.html.',
+                    (wrotePrimary ? 'JSONL written, but saved drop folder handle became invalid during ' + currentStage + '. ' : 'Saved drop folder handle is invalid or missing. ') +
+                    'Click Drop again to pick a new one.',
                     true
                 );
+            } else if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) {
+                if (!wrotePrimary) {
+                    const formats = triggerDropBrowserDownloads(archiveBase);
+                    finalizeDropSnapshotAndReset();
+                    updateHud();
+                    showToast(
+                        'Folder access blocked or expired; downloaded ' + count + ' msgs (' + formats.join(' + ') + ') instead.' +
+                        (state.autoResetAfterDrop ? ' Buffer cleared.' : ''),
+                        true
+                    );
+                } else {
+                    showToast(
+                        'JSONL saved, but ' + currentStage + ' write permission was revoked. Re-pick Drop Folder in the menu or use Download .jsonl/.md/.html.',
+                        true
+                    );
+                }
             } else if (err && err.name === 'AbortError') {
                 showToast('Drop cancelled.');
             } else {
@@ -4249,6 +5757,7 @@ ${rows.join('\n')}
     // --- Shadow DOM Compact Auto-Collapsing Top-Bar Pill HUD ---
     const host = document.createElement('div');
     host.id = 'discord-dom-capture-host';
+    host.dataset.version = SCRIPT_VERSION;
     host.style.position = 'fixed';
     host.style.top = '3px';
     host.style.right = '92px';
@@ -4564,7 +6073,7 @@ ${rows.join('\n')}
                 </div>
                 <span class="sep active-only" aria-hidden="true"></span>
                 <button type="button" class="primary" id="toggleBtn" data-tip="Start or pause live DOM scroll capture (Alt+Shift+R)">Start</button>
-                <button type="button" class="active-only" id="dropBtn" data-tip="Write LATEST_DISCORD.md + .jsonl archive (+ optional .md/.html) to your chosen folder (Alt+Shift+D)">Drop</button>
+                <button type="button" class="active-only" id="dropBtn" data-tip="Write timestamped .jsonl archive (+ optional .md/.html) to your chosen folder (Alt+Shift+D)">Drop</button>
                 <button type="button" class="active-only" id="htmlBtn" data-tip="Download true-to-Discord offline HTML archive (Alt+Shift+H)">HTML</button>
                 <button type="button" class="active-only" id="copyBtn" data-tip="Copy sorted Markdown transcript to clipboard (Alt+Shift+C)">Copy</button>
                 <button type="button" class="menu-btn" id="menuBtn" aria-haspopup="true" aria-expanded="false" aria-label="Capture options" data-tip="Options: Drop Folder, Download .jsonl/.md/.html, Restore Last, Preferences (Alt+Shift+M)">&#9662;</button>
@@ -4744,9 +6253,17 @@ ${rows.join('\n')}
         );
 
         const extraFormats = [];
-        if (state.includeMdOnDrop) extraFormats.push('.md');
-        if (state.includeHtmlOnDrop) extraFormats.push('.html');
+        const suffixParts = [];
+        if (state.includeHtmlOnDrop) {
+            extraFormats.push('.html');
+            suffixParts.push('HTML');
+        }
+        if (state.includeMdOnDrop) {
+            extraFormats.push('.md');
+            suffixParts.push('MD');
+        }
         const extraLabel = extraFormats.length ? (' + ' + extraFormats.join(' + ')) : '';
+        dropBtn.textContent = suffixParts.length ? ('Drop +' + suffixParts.join('+')) : 'Drop';
 
         if (!hasFsApi) {
             folderTag.textContent = 'Chrome/Edge';
@@ -4757,13 +6274,13 @@ ${rows.join('\n')}
             folderTag.textContent = folderName;
             dropBtn.setAttribute(
                 'data-tip',
-                'Write LATEST_DISCORD.md + .jsonl' + extraLabel + ' into "' + folderName + '" (Alt+Shift+D)'
+                'Write timestamped .jsonl' + extraLabel + ' into "' + folderName + '" (Alt+Shift+D)'
             );
         } else {
             folderTag.textContent = 'Not set';
             dropBtn.setAttribute(
                 'data-tip',
-                'Pick your drop folder once, then write LATEST_DISCORD.md + .jsonl' + extraLabel + ' in 1 click (Alt+Shift+D)'
+                'Pick your drop folder once, then write timestamped .jsonl' + extraLabel + ' in 1 click (Alt+Shift+D)'
             );
         }
     }
@@ -5130,16 +6647,57 @@ ${rows.join('\n')}
         savePrefs('redactSecrets');
     });
 
+    function clearTitleResyncTimers() {
+        if (Array.isArray(state.titleResyncTimers) && state.titleResyncTimers.length) {
+            for (const tid of state.titleResyncTimers) {
+                clearTimeout(tid);
+            }
+        }
+        state.titleResyncTimers = [];
+    }
+
+    function scheduleTitleResync(expectedBaseUrl) {
+        clearTitleResyncTimers();
+        for (const delayMs of [250, 750]) {
+            const tid = window.setTimeout(() => {
+                if (getChannelBaseUrl(location.href) !== expectedBaseUrl) {
+                    return;
+                }
+                const nextTitle = getChannelLabel();
+                if (nextTitle && (delayMs === 750 || nextTitle !== 'Discord Conversation')) {
+                    state.channelTitle = nextTitle;
+                    updateHud();
+                }
+            }, delayMs);
+            state.titleResyncTimers.push(tid);
+        }
+    }
+
+    state.channelBaseUrl = getChannelBaseUrl(location.href);
+
     function handleRouteTransition() {
         ensureHudMounted();
-        if (location.href !== state.channelUrl) {
-            state.channelUrl = location.href;
+        const currentUrl = location.href;
+        const nextBase = getChannelBaseUrl(currentUrl);
+        const prevBase = state.channelBaseUrl || getChannelBaseUrl(state.channelUrl);
+
+        if (currentUrl !== state.channelUrl) {
+            state.channelUrl = currentUrl;
+            // Intra-channel jump (/channels/guild/channel/<messageId>) must never pause capture
+            if (nextBase && prevBase && nextBase === prevBase) {
+                if (state.capturing && state.observedTarget && !state.observedTarget.isConnected) {
+                    attachChatObserver();
+                }
+                return;
+            }
+            state.channelBaseUrl = nextBase;
             if (state.capturing) {
                 if (state.messages.size === 0) {
-                    state.capturedChannelUrl = location.href;
+                    state.capturedChannelUrl = currentUrl;
                     state.channelTitle = getChannelLabel();
                     attachChatObserver();
                     updateHud();
+                    scheduleTitleResync(nextBase);
                 } else {
                     stopCapturing(true);
                     showToast('Channel changed; capture paused (' + state.messages.size + ' msgs kept from "' + state.channelTitle + '").');
@@ -5147,7 +6705,8 @@ ${rows.join('\n')}
             } else if (state.messages.size === 0) {
                 state.capturedChannelUrl = '';
                 state.channelTitle = getChannelLabel();
-            } else if (state.capturedChannelUrl && getChannelBaseUrl(location.href) !== getChannelBaseUrl(state.capturedChannelUrl)) {
+                scheduleTitleResync(nextBase);
+            } else if (state.capturedChannelUrl && nextBase !== getChannelBaseUrl(state.capturedChannelUrl)) {
                 showToast('Channel changed; ' + state.messages.size + ' buffered msgs kept from "' + state.channelTitle + '". Export or Clear before capturing here.');
             }
         } else if (state.capturing && state.observedTarget && !state.observedTarget.isConnected) {

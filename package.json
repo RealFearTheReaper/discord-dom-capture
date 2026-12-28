@@ -1,0 +1,11 @@
+{
+  "name": "discord-dom-capture",
+  "private": true,
+  "version": "2.1.2",
+  "type": "module",
+  "description": "Zero-API Discord Web DOM scroll capture userscript and offline fixture suite",
+  "scripts": {
+    "test": "node --test tests/run-tests.mjs",
+    "check": "node --check discord-dom-capture.user.js"
+  }
+}
